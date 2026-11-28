@@ -5,7 +5,7 @@ syntax = "proto3";
 // 判定规则只有一句：**客户端收到它之后要做事吗？**（等价于"这个包由谁消费"：客户端消费 → 本文件）
 //   ✅ 是 → 放这里（连接元信息、登录结果、实体生命周期、踢人、公告、错误）
 //   ❌ 否 → 不放这里。具体分两类：
-//        · 客户端**发出**的请求（Login / Reconnect / Logout / AckReliable / HeartBeat）
+//        · 客户端**发出**的请求（Login / Reconnect / Logout / HeartBeat）
 //          —— 客户端不需要"响应"自己发出的东西，它们和转发信封一起归 gate.proto；
 //        · 纯粹的**转发信封**（msg_id / conn_id / entity_id / err_msg / content 的路由外壳）。
 //

@@ -1,0 +1,31 @@
+{
+  "name": "meter-client",
+  "private": true,
+  "type": "module",
+  "version": "0.0.1",
+  "description": "客户端 SDK：帧 + 信封 + 登录/重连 + 实体视图（Cocos Creator / Node 双端）",
+  "main": "src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./node": "./src/node.ts"
+  },
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@bufbuild/protobuf": "^2.17.0"
+  },
+  "peerDependencies": {
+    "ws": "^8.23.0"
+  },
+  "peerDependenciesMeta": {
+    "ws": { "optional": true }
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "@types/ws": "^8.18.2",
+    "typescript": "^5.9.0",
+    "vitest": "^2.1.0"
+  }
+}

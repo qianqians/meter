@@ -14,6 +14,7 @@ tags: [typescript, logic-layer]
 
 世界状态的持有者与唯一写者的所在层。当前只到**运行时骨架**：帧头、RPC 三函数、每实体串行队列
 （Actor）、实体 / 组 / global 逻辑服、**多 gate 链路与跨 gate 寻址**、会话目录占位与**跨节点顶号**、
+**断线宽限期与重连**、**存储接线（entity 持有 Document）**、**优雅停机**、**JSON 配置与进程入口**、
 主动连入 gate 的链路、NATS 旁路封装。AOI、战斗判定、任务这些还没写。
 
 ## 边界
@@ -60,17 +61,28 @@ tags: [typescript, logic-layer]
 
 ## 会话与顶号
 
-一个账号只能有一个写者。三条规则都在 `src/server.ts` 的 `gate.clientLogin` 里，顺序不能变：
+一个账号只能有一个写者。四条规则都在 `src/server.ts` 的 `gate.clientLogin` 里，顺序不能变：
 
 1. **先占位**：`onLogin` 拿到 `userId/entityId` 后，先向**这条连接所在的那台 gate** 发
    `hub.claimUser`，等 `gate.ownerInfo`（占位前的旧主人 + 本次的 `seq`）。占位失败就拒绝登录——
    目录是“不能有两个写者”的前提，宁登不上也不猜。
-2. **旧主人在别的节点**：向 `hub_{旧节点}_mq` 发 `HubSessionReplaced{user_id, entity_id, gate_name,
-   conn_id, seq}`，然后本地照常建。旧节点收到后**用自己那条 gate 链路**踢旧连接、把旧实体以
-   `replaced` 退役。状态不搬（存储模块还没写），所以跨节点是“退役 + 重建”。
-3. **旧主人就在本节点**：同 `userId` + 同 `entityId` → `Entity.rebind(connId, gateName)`，
+2. **旧主人在别的节点 → 先交接**（2026-11-27）：发 `hub.sessionHandoff{user, entity, gate, conn,
+   seq, entityType, content}` 给属主（节点间请求/应答，走 `hub_{nodeId}_mq`，超时 `nodeRequestMs`
+   默认 2s）。属主在内存里有这个实体就**自己接管**：踢旧连接（`DUPLICATE_LOGIN`）→ `cancelGrace`
+   → `Entity.rebind(新conn, 新gate)` → 重发 `createPlayerEntity`（gate 据此把会话改指属主）
+   → 回 `{ok, seq}`。**发起方什么都不建**（不建实体、不发实体下行），只把 `sessionSeq` 对齐到
+   属主回的 seq——否则迟到通知会再踢一次。
+3. **交接接不下 → 才退役重建**：属主回 miss（`no_entity` / `entity_mismatch` / `no_gate` /
+   `claim_failed` / 超时）时，发起方发 `HubSessionReplaced{user, entity, gate, conn, seq}` 让属主
+   清理残留（踢旧连接 + `replaced` 退役），然后本地照常建。这是**兜底**，不是常态。
+   属主接不下的三种常见原因：实体已退役（超宽限）、进程重启、没有**新连接所在那台 gate** 的链路。
+4. **旧主人就在本节点**：同 `userId` + 同 `entityId` → `Entity.rebind(connId, gateName)`，
    **复用同一个对象**（内存状态不丢），只换连接并重发 `CreatePlayerEntity`；换了 `entityId`，
    或者 `entityId` 被另一个账号占着 → 先退役旧的（`replaced`）再建。
+
+**为什么交接而不是搬状态**：实体是内存对象（含 Actor 队列、组关系、在途回调），序列化搬过去等于
+在新节点重建一个"看起来像"的对象，actor 队列和在途状态都得重新发明。交接只搬**连接归属**，
+属主节点的对象原地不动——客户端感知与同节点顶号完全一致（收 `createPlayerEntity` + 旧连接被踢）。
 
 **`seq` 是幂等键**：迟到的 `HubSessionReplaced`（`seq` 不大于本地记的）直接丢弃，
 否则会把刚建好的新会话又踢一次。
@@ -78,28 +90,27 @@ tags: [typescript, logic-layer]
 **退役钩子带原因**：`onPlayerDestroy(player, 'disconnect' | 'replaced')`——掉线要做离线处理，
 被顶号通常要结算并提示“你已在别处登录”。复用旧对象时**不会**触发本钩子（对象还在）。
 
-## 协议映射（一次说清）
+### 断线宽限期与重连（2026-11-27）
 
-`entity.rpcRequest` → `gate.forwardHubCallClient{REQUEST}`，回包 → `{RESPONSE, 原 callback_id}`；
-`group.rpcNotify` → `gate.forwardHubCallGroup`（按 gate 分组，每个 gate 一条）；
-`global.rpcNotify` → `gate.forwardHubCallGlobal`（每台 gate 各一条）。
-**每条下行都带自己的 `gateName`**：`conn_id` 只在所属 gate 内有意义，发错链路客户端就收不到回包。
+- **掉线不立即退役**：`gate.clientDisconnect`（非顶号）挂 `graceMs`（默认 30s，`LogicServerOptions.graceMs`，
+  0 = 立即退役）计时器；超窗才 `onPlayerDestroy('disconnect')`。重连、顶号、重复登录都会取消计时器。
+- **重连**（`gate.clientReconnect`；验签在 gate——token 是 gate 签的，逻辑层只看实体在不在）：
+  重占目录（换新 conn）→ `rebind` → 重发 `createPlayerEntity` + 所在组全部 `createRemoteTo`
+  （**全量重同步**，无增量 diff）。超窗/实体没了 → `hub.kickOffClient{NOT_AUTHED=3}`，
+  客户端退回完整登录。
+- **客户端侧**归 [`../client/SPEC.md`](../client/SPEC.md)：指数退避自动重连，视图清空发生在
+  发 Reconnect **之前**（服务端先重发实体后回结果）。
 
-`hub.claimUser` → gate 回 `gate.ownerInfo`；跨节点顶号 → `hub_{node}_mq` 上的 `hub.sessionReplaced`。
-
-**登录与心跳不经过本模块**：`client.login` 由 gate 在 `hub.createPlayerEntity` 时回 `LoginResult`，
-`HeartBeat` 与空帧 ping 由 gate 直接答。逻辑层只在 `gate.clientUplink` 里看到 logout 与 ack。
-
-## 存储（`src/storage/`）
+## 存储（`src/storage/`）——已接线
 
 形状取自 go-zero 的 `sqlc.CachedConn` + `cache.cacheNode`，按本项目改了三点（理由在 `storage/types.ts` 头部）：
 
 - **文档粒度**：一条记录 = 一个 `Document<T>`（`JSON.stringify` 整个 `T`），PG 一张通用表
   `documents(kind, doc_id, version, body jsonb, updated_at)`。一个文档一个缓存键——
-  go-zero 那套"主键键 + 每个唯一索引键 + 5s 安全间隙"在这里不存在。
+  go-zero 那套“主键键 + 每个唯一索引键 + 5s 安全间隙”在这里不存在。
 - **写穿**：事件路径（迁移 / 顶号 / 下线）调 `save()`，**先 PG（版本 CAS）再 Redis（`SET ... PX`）**；
   库写失败直接抛（缓存里不会出现库上没有的版本），库成功而缓存失败只记日志并 `DEL` 掉旧值，
-  不把"缓存失败"升级成"存档失败"。
+  不把“缓存失败”升级成“存档失败”。
 - **淘汰靠 TTL**：`cache.ttlMs`；离线回收由生命周期调 `delete()`（先删缓存再删库）。周期写盘由两个
   间隔控制（`flush.cacheIntervalMs` / `flush.pgIntervalMs`，缓存比库写得勤），只写 `track()` 登记过的文档。
 
@@ -108,14 +119,44 @@ tags: [typescript, logic-layer]
 版本冲突抛 `StorageConflictError`（错误码 12，与 `common.proto` 的 `STORAGE_CONFLICT` 一致）。
 
 **已知取舍**：缓存间隔 < 库间隔时，**缓存里的版本可能比库新**（周期写盘先写缓存、后写库）。进程崩溃
-会退回到上一次落库的值——这是"缓存写得更勤"换来的，写库间隔就是可接受的回退窗口。
+会退回到上一次落库的值——这是“缓存写得更勤”换来的，写库间隔就是可接受的回退窗口。
 
-**还没接**：登录加载 / 周期存盘 / 下线落库 / 顶号与迁移前存盘——模块与适配器都在，接线是下一项。
-`documents` 表的迁移还没工具化（`SCHEMA_SQL` + `-migrate` 先手动跑）。
-**客户端共享代码不要 import `storage/`**（它带 `pg` / `redis` 两个 Node 驱动）；它在 hub 侧使用。
+**接线（2026-11-27）**：`Entity.attachDocument(store, doc)`（业务在 `onPlayerCreate` 里 load 后挂上）/
+`touchDocument()`（标脏 + 登记周期写盘）/ `persistDocument()`（全量 save，不脏幂等）。
+`destroyEntity` 在钩子后自动存档（fire-and-forget 记入 `pendingSaves`，失败只记日志——退役不能被
+存储故障拖住）。**真驱动链路（PG + Redis）未在本机验证**（两服务都没起，集成用例 skip）——
+接线逻辑由假 store 单测覆盖。`documents` 表迁移还没工具化（`SCHEMA_SQL` + `-migrate` 先手动跑）。
+**客户端共享代码不要 import `storage/`**（它带 `pg` / `redis` 两个 Node 驱动）；`entity.ts` 只
+type-only import `storage/types`，不碰驱动。
+
+## 停机与进程入口（2026-11-27）
+
+- **`server.shutdown()`**（幂等）：拒新登录（KickOff `TARGET_BUSY=11`）→ 取消全部宽限期计时器 →
+  `fence()` 全部在途调用 → 等在途退役存档 → **全量落盘**（挂了文档的实体挨个 `save`，不等周期）→
+  退役全部实体（钩子照跑）→ 退总线。断 gate 链路与关存储连接由 `main.ts` 做（它握着 socket 与驱动）。
+- **`src/main.ts`**：进程入口（`-config` / `-dump-config`）。读 `src/config.ts` 的 JSON 配置
+  （与 gate 同款纪律：默认值唯一来源、`//` 键注释、dump 往返、启动校验），连全部 gate，
+  演示桩 `onLogin` / `onPlayerCreate`（`entity.attack` 回显 + 玩家文档 load/attach）。
+  **演示桩不是业务**：正式接入时业务侧换掉两个钩子。SIGTERM/SIGINT → `server.shutdown()` →
+  断链路 → 关存储。跑法：`npm run build:main && npm run main -- -config logic.json`（Node 不认
+  TS 的无扩展名 import，走 esbuild 打包，与 e2e 同管线）。
+
+## 协议映射（一次说清）
+
+`entity.rpcRequest` → `gate.forwardHubCallClient{REQUEST}`，回包 → `{RESPONSE, 原 callback_id}`；
+`group.rpcNotify` → `gate.forwardHubCallGroup`（按 gate 分组，每个 gate 一条）；
+`global.rpcNotify` → `gate.forwardHubCallGlobal`（每台 gate 各一条）。
+**每条下行都带自己的 `gateName`**：`conn_id` 只在所属 gate 内有意义，发错链路客户端就收不到回包。
+
+`hub.claimUser` → gate 回 `gate.ownerInfo`；跨节点顶号 → `hub_{node}_mq` 上的
+`hub.sessionHandoff`（请求/应答，接管）或 `hub.sessionReplaced`（单向，仅 miss 兜底清理）。
+
+**登录/重连/心跳不经过本模块的回包装配**：`client.login` 与 `client.reconnect` 的 REQUEST 由 gate
+记配对号，逻辑层只发 `hub.createPlayerEntity`（gate 据此回 `LoginResult` / `ReconnectResult`）；
+`HeartBeat` 与空帧 ping 由 gate 直接答。逻辑层在 `gate.clientUplink` 里只看到 logout。
 
 ## 还没接
 
-断线重连（`gate.clientReconnect`）、跨服实体调用（NATS `entity_{id}_logic_mq`，缺实体所有权表）、
-方法级内容鉴权（框架只转发，鉴权是每个可被客户端调用的方法自己的责任）、
-以及上面「存储」一节末尾列的接线。
+跨服实体调用（NATS `entity_{id}_logic_mq`，缺实体所有权表）、方法级内容鉴权（框架只转发，鉴权是
+每个可被客户端调用的方法自己的责任）、停机时主动发 `GateDrain`（gate 摘节点）、跨节点顶号的
+新节点 `load` 同一份状态（正常路径已经是 handoff 接管、内存态不丢；只有 miss 兜底才重建）。

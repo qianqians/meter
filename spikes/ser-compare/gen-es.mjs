@@ -10,7 +10,7 @@
 // 运行：node gen-es.mjs
 // 前置：protoc 已把 descriptor 写到 gen/state.desc（见 build.sh 里的那一行）
 
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, unlinkSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -39,9 +39,24 @@ const response = fromBinary(
 
 if (response.error) throw new Error(`protoc-gen-es: ${response.error}`);
 
+// Windows 上覆盖已存在的生成物偶尔会 EBUSY/UNKNOWN(-4094)——杀软/索引器正持有句柄。
+// 先删再写，失败重试几次（删也不需要，删不掉就说明还锁着，等一下再试）。
+function writeWithRetry(path, content) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      try { unlinkSync(path); } catch { /* 不存在，正常 */ }
+      writeFileSync(path, content);
+      return;
+    } catch (err) {
+      if (attempt >= 6) throw err;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150 * attempt);
+    }
+  }
+}
+
 for (const f of response.file) {
   const path = join(OUT, f.name);
   mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, f.content);
+  writeWithRetry(path, f.content);
   console.log(`written ${path} (${f.content.length} bytes)`);
 }

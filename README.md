@@ -68,7 +68,7 @@ Creator。**规格的权威记录在 [`goal-and-requirements.md`](goal-and-requi
 
 ## 状态
 
-服务端引擎骨架（gate ⇄ core 端到端已通）。**代码有四处**：`spikes/`（可复现的基准与探针）、`schema/`（框架协议 + codegen 校验）、`core/`（逻辑层运行时：帧头 + RPC 三函数 + 实体/组/global 逻辑服，48 条测试 + e2e）、`gate/`（接入层 Go 骨架：帧头 + 会话表 + 分派，能起、能回包）。**端到端已通**（WS 客户端 → gate → TS 逻辑服 → 回包/广播），但业务逻辑、持久化、跨服还没接。
+服务端引擎骨架（gate ⇄ core 端到端已通）。**代码有五处**：`spikes/`（可复现的基准与探针）、`schema/`（框架协议 + codegen 校验）、`core/`（逻辑层运行时：帧头 + RPC 三函数 + 实体/组/global 逻辑服 + 宽限期重连 + 存储接线 + 优雅停机 + JSON 配置进程入口，109 条测试 + e2e）、`gate/`（接入层 Go 骨架：帧头 + 会话表 + 分派 + WSS + resume_token，能起、能回包）、`client/`（客户端 SDK：帧 + 信封 + 登录/重连 + 实体视图，Cocos/Node 双端）。**端到端已通**（SDK 客户端 --WSS--> gate → TS 逻辑服 → 回包/广播/断线重连），但业务逻辑、跨服还没接。
 
 `docs/mmorpg-verification-plan.md` 中的三个实验**均未执行**——本次会话的 shell（pwsh）不可用（每次调用以 `0xC0000142` / DLL 初始化失败退出），因此没有编译、没有运行、没有测量。该文档是**待执行的协议**，不是实测报告。
 
@@ -92,20 +92,25 @@ cd schema && ./check.sh     # protoc + protoc-gen-go + protoc-gen-es，再跑 11
 
 ### `core/`：逻辑层运行时
 
-`docs/protocol-map.md` 里定的两条硬规格 + **游戏逻辑服**（参考 abelkhan hub 的结构），`npm test` 48 条全过，`npm run e2e` 全链路（真 gate + 逻辑服 + WS 客户端）验收：
+`docs/protocol-map.md` 里定的两条硬规格 + **游戏逻辑服**（参考 abelkhan hub 的结构），`npm test` 109 条全过，`npm run e2e` 全链路（真 gate + 逻辑服 + **客户端 SDK**）验收：
 
 - **8 字节帧头**（`flags:zstd | len:u24 | ts:u32`）：编解码、半包、未知 flag 抛错、`ts` 跨 32 位回绕与异常时钟 clamp
 - **RPC 三函数**（客户端侧）：`callEntity(method, reqBytes, RspSchema)` / `callGroup(method, reqBytes)` / `register(method, ReqSchema, RspSchema, handler)` —— 信封装配、`callback_id` 配对、超时、未知方法丢弃+计数
 - **实体**（`entity.ts`）：玩家/怪统一管理；`register` 收客户端调用，`rpcRequest`/`rpcNotify` 调客户端；视图同步三原语（createRemoteTo/deleteRemoteFrom/refreshTo）
 - **组**（`group.ts`）：join/leave 双向视图同步 + `rpcNotify` 组广播
-- **逻辑服**（`server.ts` + `gatelink.ts`）：TCP 连 gate（`logic.hello` 握手）+ 上行分派（login/request/response/disconnect）+ `global.rpcNotify` 全服广播
+- **逻辑服**（`server.ts` + `gatelink.ts`）：TCP 连 gate（`logic.hello` 握手）+ 上行分派（login/request/response/disconnect/reconnect）+ `global.rpcNotify` 全服广播
+- **断线宽限期与重连**：掉线后实体保留 `graceMs`（默认 30s），窗口内重连 → rebind + 全量重同步；超窗/被顶 → 退役（存档 + 钩子）
+- **存储接线**：`Entity.attachDocument`（登录 load：Redis→PG）→ 退役/停机 save（先库后缓存）→ 双间隔周期写盘；**真驱动链路待环境验证**（本机无 PG/Redis）
+- **优雅停机**：`server.shutdown()`（拒新登录 → fence → 全量落盘 → 退役）+ `main.ts` 接 SIGTERM/SIGINT
+- **JSON 配置 + 进程入口**：`config.ts`（与 gate 同款纪律）+ `main.ts`（`-config` / `-dump-config`，演示桩钩子）
 - **NATS 旁路**（`natsmq.ts`）：`entity_{id}_logic_mq` / `entity_{id}_gate_mq` 的 publish/consume 封装
 
 ```bash
-cd schema && ./check.sh    # codegen → core/src/gen/（已 gitignore）
+cd schema && ./check.sh    # codegen → core/src/gen 与 client/src/gen + 帧头一致断言
 cd ../core && npm install && npm test
-cd ../gate && go build -o ../core/scripts/gate-e2e.exe ./cmd/gate   # e2e 用
-cd ../core && npm run e2e
+cd ../client && npm install && npm test
+cd ../gate && go build -o ../core/scripts/gate-e2e.exe ./cmd/gate         && go build -o ../core/scripts/gencert-e2e.exe ./cmd/gencert   # e2e 用
+cd ../core && npm run e2e   # 客户端走 WSS（自签证书），⑧ 含断线重连
 ```
 
 ### `gate/`：接入层骨架（Go）
@@ -117,9 +122,10 @@ cd ../gate && go build ./... && go test ./... && go run ./cmd/gate -config confi
 
 - **8 字节帧头**与 `core/src/frame.ts` **逐字节一致**（`golden_test.go` 里钉了黄金向量）
 - **会话表**：`conn → (user, entity, node)` 与 `entity → conn` 双向；同实体被新连接绑走时返回旧会话由 gate 踢掉
-- **两个监听端口**：对外 WebSocket（客户端）、对内 TCP（逻辑节点连入，首帧 `logic.hello`）
+- **两个监听端口**：**对外只监听 WSS**（TLS 必配：生产 = 云厂商 SSL 证书服务的 PEM，本地 = `go run ./cmd/gencert` 自签）、对内 TCP（逻辑节点连入，首帧 `logic.hello`）
 - **hub 路由**：上行包成 `ClientRequestHub/NotifyHub/ResponseHub`，下行把 `Hub*` / `GateForwardHub*` 译成客户端消息；组播按连接去重、广播遍历
-- **JSON 配置**（结构体即文档，`gate -dump-config` 可导出带注释的默认配置）：对内 TCP / 对外 WS+TLS / consul / redis（缓存）/ NATS（消息队列旁路）/ 日志目录与轮转
+- **JSON 配置**（结构体即文档，`gate -dump-config` 可导出带注释的默认配置）：对内 TCP / 对外 WSS+TLS / 重连密钥与有效期 / consul / redis（会话目录）/ NATS（消息队列旁路）/ 日志目录与轮转
+- **断线重连**：登录签发 `resume_token`（HMAC，无状态验签）+ 近期会话表/目录路由 + `ReconnectResult`
 - **consul**：服务注册（注册对内 TCP 端口，客户端端口放 meta）+ **每 N 秒上报一次状态**（同时是 TTL 心跳，`clients=… logic=… up=…/s down=…/s`）+ 退出注销；不引 SDK
 - 已冒烟（`gate/scripts/smoke.py`，零依赖）：两个端口 → 建会话 → 上行转发 → 逻辑层调客户端 → 踢人，六步全过
 

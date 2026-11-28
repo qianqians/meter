@@ -12,6 +12,7 @@ import {
   ClientDisconnectSchema,
   ClientResponseHubSchema,
   GateForwardClientRequestServiceSchema,
+  GateForwardClientRequestReconnectSchema,
   HubClaimUserSchema,
 } from './gen/logic_gate_pb';
 import {
@@ -26,6 +27,7 @@ import { HubSessionReplacedSchema } from './gen/logic_logic_pb';
 import { ErrorCodeSchema } from './gen/common_pb';
 import { createLogicServer, type Transport } from './server';
 import { envelopeBytes } from './entity';
+import type { Document, DocumentStore, StorageStats } from './storage/types';
 
 /** 内存 pair：一端 send 的 envelope 字节立刻进另一端 onData。 */
 function pair(): [Transport, Transport] {
@@ -225,6 +227,7 @@ describe('断开与组', () => {
     const g = fakeGate();
     const server = createLogicServer({
       gates: [{ name: 'g1', transport: g.logicSide }], nodeId: 'n1',
+      graceMs: 0, // 本测例验证「立即退役」的旧语义；宽限期行为见「断线重连」分组
       onLogin: (_l, { connId }) => ({ ok: true, userId: `u-${connId}`, entityId: `e-${connId}`, entityType: 'player', content: new Uint8Array() }),
     });
     for (const c of ['c1', 'c2']) {
@@ -319,36 +322,38 @@ describe('执行模型：同一实体的两个 REQUEST 串行', () => {
   });
 });
 
-describe('顶号：同账号重新登录', () => {
   /** 起一个逻辑服；onLogin 按 connId 给固定的 userId/entityId（可覆盖）。 */
-  function setup(opts: {
-    entityId?: (connId: string) => string;
-    userId?: string;
-    onDestroy?: (reason: string) => void;
-  } = {}) {
-    const g = fakeGate();
-    const userId = opts.userId ?? 'u1';
-    const entityId = opts.entityId ?? (() => 'e1');
-    const server = createLogicServer({
-      gates: [{ name: 'g1', transport: g.logicSide }], nodeId: 'n1',
-      onLogin: (_login, { connId }) => ({
-        ok: true, userId, entityId: entityId(connId), entityType: 'player', content: new Uint8Array([1]),
-      }),
-      onPlayerCreate: (p) => {
-        p.register('entity.echo', RefreshEntitySchema, RefreshEntitySchema, () =>
-          create(RefreshEntitySchema, { entityId: p.id }));
-      },
-      onPlayerDestroy: (p, reason) => { opts.onDestroy?.(reason); void p; },
-    });
-    const login = (connId: string) => g.push({
-      msgType: MsgType.MSG_REQUEST, method: 'gate.clientLogin', body:
-        toBinary(GateForwardClientRequestServiceSchema, create(GateForwardClientRequestServiceSchema, {
-          serviceName: 'auth', gateName: 'g1', connId, content: loginBytes(connId),
-        })),
-    });
-    return { g, server, login };
-  }
+function setup(opts: {
+  entityId?: (connId: string) => string;
+  userId?: string;
+  onDestroy?: (reason: string) => void;
+  graceMs?: number;
+} = {}) {
+  const g = fakeGate();
+  const userId = opts.userId ?? 'u1';
+  const entityId = opts.entityId ?? (() => 'e1');
+  const server = createLogicServer({
+    gates: [{ name: 'g1', transport: g.logicSide }], nodeId: 'n1',
+    graceMs: opts.graceMs,
+    onLogin: (_login, { connId }) => ({
+      ok: true, userId, entityId: entityId(connId), entityType: 'player', content: new Uint8Array([1]),
+    }),
+    onPlayerCreate: (p) => {
+      p.register('entity.echo', RefreshEntitySchema, RefreshEntitySchema, () =>
+        create(RefreshEntitySchema, { entityId: p.id }));
+    },
+    onPlayerDestroy: (p, reason) => { opts.onDestroy?.(reason); void p; },
+  });
+  const login = (connId: string) => g.push({
+    msgType: MsgType.MSG_REQUEST, method: 'gate.clientLogin', body:
+      toBinary(GateForwardClientRequestServiceSchema, create(GateForwardClientRequestServiceSchema, {
+        serviceName: 'auth', gateName: 'g1', connId, content: loginBytes(connId),
+      })),
+  });
+  return { g, server, login };
+}
 
+describe('顶号：同账号重新登录', () => {
   it('同 userId + 同 entityId：复用同一个对象（换 connId、重发 create_player、旧在途请求被拒）', async () => {
     const { g, server, login } = setup();
 
@@ -419,9 +424,9 @@ describe('顶号：同账号重新登录', () => {
     expect(server.entityOf('e1')?.userId).toBe('u2');
   });
 
-  it('普通断开：reason 是 disconnect', async () => {
+  it('普通断开：宽限期归零时立即退役，reason 是 disconnect', async () => {
     const reasons: string[] = [];
-    const { g, server, login } = setup({ onDestroy: (r) => reasons.push(r) });
+    const { g, server, login } = setup({ onDestroy: (r) => reasons.push(r), graceMs: 0 });
 
     login('c1');
     await g.waitIdle();
@@ -451,6 +456,335 @@ describe('顶号：同账号重新登录', () => {
       })) });
     await g.waitIdle();
     expect(reasons).toEqual(['replaced']);
+  });
+});
+
+describe('断线重连（宽限期）', () => {
+  it('掉线后实体保留到宽限期结束才退役', async () => {
+    const reasons: string[] = [];
+    const { g, server, login } = setup({ onDestroy: (r) => reasons.push(r), graceMs: 60 });
+
+    login('c1');
+    await g.waitIdle();
+
+    g.push({ msgType: MsgType.MSG_NOTIFY, method: 'gate.clientDisconnect', body:
+      toBinary(ClientDisconnectSchema, create(ClientDisconnectSchema, { connId: 'c1', userId: 'u1', entityId: 'e1' })) });
+    await g.waitIdle();
+    expect(server.entityOf('e1')).toBeDefined(); // 宽限期内还在
+    expect(reasons).toEqual([]);
+
+    await new Promise((r) => setTimeout(r, 90)); // 超窗
+    expect(server.entityOf('e1')).toBeUndefined();
+    expect(reasons).toEqual(['disconnect']);
+  });
+
+  it('宽限期内重连：复用旧实体 + rebind + 重发 createPlayerEntity + 重占目录', async () => {
+    const { g, server, login } = setup({ graceMs: 10_000 });
+
+    login('c1');
+    await g.waitIdle();
+    const first = server.entityOf('e1');
+    if (!first) throw new Error('登录没建实体');
+
+    g.push({ msgType: MsgType.MSG_NOTIFY, method: 'gate.clientDisconnect', body:
+      toBinary(ClientDisconnectSchema, create(ClientDisconnectSchema, { connId: 'c1', userId: 'u1', entityId: 'e1' })) });
+    await g.waitIdle();
+
+    // gate 已验签（不在这里测），转发时带 user_id + 新 conn_id
+    g.push({ msgType: MsgType.MSG_REQUEST, method: 'gate.clientReconnect', body:
+      toBinary(GateForwardClientRequestReconnectSchema, create(GateForwardClientRequestReconnectSchema, {
+        gateName: 'g1', connId: 'c2', userId: 'u1', content: new Uint8Array(),
+      })) });
+    await g.waitIdle();
+
+    expect(server.entityOf('e1')).toBe(first); // 同一个对象
+    expect(first.connId).toBe('c2');
+    expect(server.stats.reconnects).toBe(1);
+    const created = g.down.filter(({ env }) => env.method === 'hub.createPlayerEntity');
+    expect(created.length).toBe(2); // 登录一次 + 重连一次
+    // 宽限期计时器被取消：超窗后不退役
+    await new Promise((r) => setTimeout(r, 30));
+    expect(server.entityOf('e1')).toBeDefined();
+  });
+
+  it('超窗后的重连：踢回完整登录（hub.kickOffClient + NOT_AUTHED）', async () => {
+    const { g, login } = setup({ graceMs: 40 });
+
+    login('c1');
+    await g.waitIdle();
+    g.push({ msgType: MsgType.MSG_NOTIFY, method: 'gate.clientDisconnect', body:
+      toBinary(ClientDisconnectSchema, create(ClientDisconnectSchema, { connId: 'c1', userId: 'u1', entityId: 'e1' })) });
+    await new Promise((r) => setTimeout(r, 60)); // 超窗退役
+
+    g.push({ msgType: MsgType.MSG_REQUEST, method: 'gate.clientReconnect', body:
+      toBinary(GateForwardClientRequestReconnectSchema, create(GateForwardClientRequestReconnectSchema, {
+        gateName: 'g1', connId: 'c2', userId: 'u1', content: new Uint8Array(),
+      })) });
+    await g.waitIdle();
+
+    const env = g.last();
+    expect(env?.method).toBe('hub.kickOffClient');
+    const body = fromBinary(HubKickOffClientSchema, env!.body);
+    expect(body.connId).toBe('c2');
+    expect(body.error?.code).toBe(3); // NOT_AUTHED
+  });
+});
+
+describe('跨节点顶号走 rebind（实体留在属主节点）', () => {
+  /** 假总线：subject → 订阅者。 */
+  function makeBus() {
+    const subs = new Map<string, (b: Uint8Array) => void>();
+    return {
+      bus: {
+        publish: (subject: string, body: Uint8Array) => { queueMicrotask(() => subs.get(subject)?.(body)); },
+        subscribe: (subject: string, cb: (b: Uint8Array) => void) => {
+          subs.set(subject, cb);
+          return () => { subs.delete(subject); };
+        },
+      },
+    };
+  }
+
+  /** 假会话目录：与 gate 侧那条 Lua 同语义（读旧值 + seq+1 + 写新值）。 */
+  function makeDir() {
+    type Rec = { nodeId: string; gateName: string; connId: string; entityId: string; seq: bigint };
+    const map = new Map<string, Rec>();
+    const claim = (nodeId: string, gateName: string) => (
+      req: { userId: string; entityId: string; connId: string },
+    ): ClaimReply => {
+      const prev = map.get(req.userId);
+      const next = { nodeId, gateName, connId: req.connId, entityId: req.entityId, seq: (prev?.seq ?? 0n) + 1n };
+      map.set(req.userId, next);
+      return { ...(prev ?? {}), seq: next.seq };
+    };
+    return { map, claim };
+  }
+
+  /**
+   * 假 gate 池：**每条 (节点, gate) 一条链路**——真部署里每台逻辑节点各有自己到每台 gate 的 TCP。
+   * 共用一条链路会让两个服务器抢同一个 sink，测出来的东西不是真的。
+   */
+  function makeGatePool(dir: ReturnType<typeof makeDir>) {
+    const links = new Map<string, ReturnType<typeof fakeGate>>();
+    const key = (nodeId: string, gateName: string) => `${nodeId}@${gateName}`;
+    return {
+      linkFor(nodeId: string, gateName: string) {
+        const k = key(nodeId, gateName);
+        let g = links.get(k);
+        if (!g) { g = fakeGate({ claim: dir.claim(nodeId, gateName) }); links.set(k, g); }
+        return g;
+      },
+      /** 某台 gate 上收到的所有下行（跨节点的连接都算——gate 视角只有一条流）。 */
+      downsOn(gateName: string) {
+        const out: { env: ReturnType<typeof fromBinary<typeof EnvelopeSchema>>; bytes: Uint8Array }[] = [];
+        for (const [k, g] of links) if (k.endsWith('@' + gateName)) out.push(...g.down);
+        return out;
+      },
+    };
+  }
+
+  /** 起一个逻辑节点：`gateNames` 是它连着的 gate（只连一台就模拟"属主没有新 gate 链路"）。 */
+  function makeNode(
+    nodeId: string,
+    pool: ReturnType<typeof makeGatePool>,
+    gateNames: string[],
+    bus: ReturnType<typeof makeBus>['bus'],
+    opts: { graceMs?: number; entityId?: string; onDestroy?: (r: string) => void } = {},
+  ) {
+    const reasons: string[] = [];
+    const server = createLogicServer({
+      nodeId,
+      gates: gateNames.map((n) => ({ name: n, transport: pool.linkFor(nodeId, n).logicSide })),
+      bus,
+      graceMs: opts.graceMs,
+      onLogin: () => ({
+        ok: true, userId: 'u1', entityId: opts.entityId ?? 'e1', entityType: 'player', content: new Uint8Array([7]),
+      }),
+      onPlayerDestroy: (_p, r) => { reasons.push(r); opts.onDestroy?.(r); },
+    });
+    const login = (gateName: string, connId: string) => {
+      pool.linkFor(nodeId, gateName).push({ msgType: MsgType.MSG_REQUEST, method: 'gate.clientLogin', body:
+        toBinary(GateForwardClientRequestServiceSchema, create(GateForwardClientRequestServiceSchema, {
+          serviceName: 'auth', gateName, connId, content: loginBytes(connId),
+        })) });
+    };
+    return { server, reasons, login };
+  }
+
+  it('属主接管：rebind 到新连接（同一个对象）+ 踢旧连接 + 在属主自己的链路上重发实体', async () => {
+    const { bus } = makeBus();
+    const dir = makeDir();
+    const pool = makeGatePool(dir);
+
+    const a = makeNode('n1', pool, ['g1', 'g2'], bus);
+    const b = makeNode('n2', pool, ['g1', 'g2'], bus);
+
+    a.login('g1', 'c1');
+    await new Promise((r) => setTimeout(r, 20));
+    const first = a.server.entityOf('e1');
+    if (!first) throw new Error('n1 没建实体');
+    (first as unknown as { marker: string }).marker = 'n1-memory';
+
+    b.login('g2', 'c2');
+    await new Promise((r) => setTimeout(r, 40));
+
+    // 发起方什么也没建：登录是交接出去的
+    expect(b.server.entityOf('e1')).toBeUndefined();
+    expect(b.server.stats.handoffs).toBe(1);
+    expect(b.server.stats.handoffMissed).toBe(0);
+
+    // 属主接管：同一个对象，连接换成 g2/c2，内存态还在
+    const after = a.server.entityOf('e1');
+    expect(after).toBe(first);
+    expect((after as unknown as { marker: string }).marker).toBe('n1-memory');
+    expect(after?.connId).toBe('c2');
+    expect(after?.gateName).toBe('g2');
+    expect(a.server.stats.handoffsIn).toBe(1);
+    expect(a.server.stats.replacedByOther).toBe(0);
+    expect(a.reasons).toEqual([]); // 没有走"退役"
+
+    // 旧连接在 g1 上被踢；新连接在 g2 上收到 createPlayerEntity（只有属主发的那一次）
+    const kick = pool.downsOn('g1').find(({ env }) => env.method === 'hub.kickOffClient');
+    expect(kick).toBeDefined();
+    expect(fromBinary(HubKickOffClientSchema, kick!.env.body).connId).toBe('c1');
+    const created = pool.downsOn('g2').filter(({ env }) => env.method === 'hub.createPlayerEntity');
+    expect(created.length).toBe(1);
+    expect(fromBinary(HubCreatePlayerEntitySchema, created[0]!.env.body).connId).toBe('c2');
+
+    // 目录归属改成了属主节点
+    expect(dir.map.get('u1')?.nodeId).toBe('n1');
+    expect(dir.map.get('u1')?.connId).toBe('c2');
+  });
+
+  it('属主没有新连接所在 gate 的链路 → 回 miss，发起方落库重建', async () => {
+    const { bus } = makeBus();
+    const dir = makeDir();
+    const pool = makeGatePool(dir);
+
+    const a = makeNode('n1', pool, ['g1'], bus);   // 属主只连 g1
+    const b = makeNode('n2', pool, ['g2'], bus);   // 新连接在 g2
+
+    a.login('g1', 'c1');
+    await new Promise((r) => setTimeout(r, 20));
+    const first = a.server.entityOf('e1');
+
+    b.login('g2', 'c2');
+    await new Promise((r) => setTimeout(r, 60));
+
+    expect(b.server.stats.handoffMissed).toBe(1);
+    expect(b.server.stats.handoffs).toBe(0);
+    // 兜底：发起方自己建（这条路径上内存态不保留——已知取舍）
+    expect(b.server.entityOf('e1')).toBeDefined();
+    expect(b.server.entityOf('e1')).not.toBe(first);
+    // 属主收到 sessionReplaced 清理残留
+    expect(a.server.entityOf('e1')).toBeUndefined();
+    expect(a.reasons).toEqual(['replaced']);
+  });
+
+  it('实体 id 不一致（换角色）→ miss，属主退役 + 发起方重建', async () => {
+    const { bus } = makeBus();
+    const dir = makeDir();
+    const pool = makeGatePool(dir);
+
+    const a = makeNode('n1', pool, ['g1', 'g2'], bus);
+    const b = makeNode('n2', pool, ['g1', 'g2'], bus, { entityId: 'e-new' });
+
+    a.login('g1', 'c1');
+    await new Promise((r) => setTimeout(r, 20));
+    expect(a.server.entityOf('e1')).toBeDefined();
+
+    b.login('g2', 'c2');
+    await new Promise((r) => setTimeout(r, 60));
+
+    expect(b.server.stats.handoffMissed).toBe(1);
+    expect(a.server.entityOf('e1')).toBeUndefined();
+    expect(a.reasons).toEqual(['replaced']);
+    expect(b.server.entityOf('e-new')).toBeDefined();
+  });
+});
+
+describe('优雅停机与存档接线', () => {
+  /** 记 save 次数的假 store（版本每次 +1）。 */
+  function fakeStore() {
+    const saved: string[] = [];
+    return {
+      saved,
+      store: {
+        async load() { return undefined; },
+        async save(doc: Document<unknown>) {
+          saved.push(doc.id);
+          return { ...doc, version: doc.version + 1, dirty: false, savedAt: 1 };
+        },
+        async delete() { /* 未用 */ },
+        track() { /* 未用 */ },
+        async flushDirty() { return { cache: 0, pg: 0 }; },
+        get dirtyCount() { return 0; },
+        stats: { cacheHit: 0, cacheMiss: 0, cacheError: 0, cacheBad: 0, pgLoad: 0, pgSave: 0, conflict: 0, cacheWriteFailed: 0, deletes: 0 } as StorageStats,
+      },
+    };
+  }
+
+  it('实体退役（掉线超窗）：框架自动存档一次', async () => {
+    const { g, server, login } = setup({ graceMs: 30 });
+    const { saved, store } = fakeStore();
+
+    login('c1');
+    await g.waitIdle();
+    const e = server.entityOf('e1');
+    if (!e) throw new Error('登录没建实体');
+    e.attachDocument(store, { kind: 'player', id: 'e1', value: { hp: 1 }, version: 0, dirty: true, savedAt: 0 });
+
+    g.push({ msgType: MsgType.MSG_NOTIFY, method: 'gate.clientDisconnect', body:
+      toBinary(ClientDisconnectSchema, create(ClientDisconnectSchema, { connId: 'c1', userId: 'u1', entityId: 'e1' })) });
+    await new Promise((r) => setTimeout(r, 60)); // 超窗退役
+    await new Promise((r) => setTimeout(r, 0)); // 等 fire-and-forget 存档落地
+
+    expect(server.entityOf('e1')).toBeUndefined();
+    expect(saved).toEqual(['e1']);
+  });
+
+  it('shutdown：宽限期取消 + 全量落盘 + 全部实体退役（reason=disconnect）', async () => {
+    const reasons: string[] = [];
+    const { g, server, login } = setup({ graceMs: 60_000, onDestroy: (r) => reasons.push(r) });
+    const { saved, store } = fakeStore();
+
+    login('c1');
+    await g.waitIdle();
+    const e = server.entityOf('e1');
+    if (!e) throw new Error('登录没建实体');
+    e.attachDocument(store, { kind: 'player', id: 'e1', value: { hp: 1 }, version: 0, dirty: true, savedAt: 0 });
+
+    // 掉线进宽限期（不该被停机后的计时器再退役一次）
+    g.push({ msgType: MsgType.MSG_NOTIFY, method: 'gate.clientDisconnect', body:
+      toBinary(ClientDisconnectSchema, create(ClientDisconnectSchema, { connId: 'c1', userId: 'u1', entityId: 'e1' })) });
+    await g.waitIdle();
+
+    await server.shutdown();
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(saved).toEqual(['e1']); // 停机全量落盘
+    expect(server.entityOf('e1')).toBeUndefined();
+    expect(reasons).toEqual(['disconnect']);
+    // 停机后再等一个宽限期：不该有第二次退役/存档
+    await new Promise((r) => setTimeout(r, 80));
+    expect(saved.length).toBe(1);
+    expect(reasons.length).toBe(1);
+  });
+
+  it('停机后拒新登录（TARGET_BUSY=11）', async () => {
+    const { g, server, login } = setup();
+    login('c1');
+    await g.waitIdle();
+
+    await server.shutdown();
+
+    login('c2');
+    await g.waitIdle();
+    const env = g.last();
+    expect(env?.method).toBe('hub.kickOffClient');
+    const body = fromBinary(HubKickOffClientSchema, env!.body);
+    expect(body.connId).toBe('c2');
+    expect(body.error?.code).toBe(11);
   });
 });
 

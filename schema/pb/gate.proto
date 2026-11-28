@@ -64,13 +64,6 @@ message HeartBeat {
   uint64 client_time_ms = 1;
 }
 
-// 可靠消息确认（跨服/可离线消息的"至少一次 + 去重"）。
-// 客户端收到带 seq 的可靠消息并处理后，原样回填 seq。
-message AckReliable {
-  string entity_id = 1;
-  uint64 seq = 2;
-}
-
 // ---------------------------------------------------------------------------
 // 四、上行统一包装
 // ---------------------------------------------------------------------------
@@ -83,7 +76,6 @@ message ClientUplink {
     Reconnect   reconnect = 2;
     Logout      logout    = 3;
     HeartBeat   heartbeat = 4;
-    AckReliable ack       = 5;
     CallEntity  call      = 6;   // 带 entity_id 的业务调用（怪 / NPC / 自己）
   }
 }

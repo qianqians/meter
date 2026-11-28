@@ -18,6 +18,7 @@ type fakeDir struct {
 	claims   []sessiondir.Entry
 	released []string
 	refreshN int
+	getEntry *sessiondir.Entry
 }
 
 func (f *fakeDir) Claim(_ context.Context, userID string, e sessiondir.Entry) (*sessiondir.Entry, uint64, error) {
@@ -36,6 +37,13 @@ func (f *fakeDir) Refresh(context.Context, string, string, string) (bool, error)
 func (f *fakeDir) Release(_ context.Context, userID, gate, conn string) (bool, error) {
 	f.released = append(f.released, userID+"@"+gate+"/"+conn)
 	return true, nil
+}
+
+func (f *fakeDir) Get(_ context.Context, userID string) (*sessiondir.Entry, error) {
+	if f.getEntry == nil {
+		return nil, nil
+	}
+	return f.getEntry, nil
 }
 
 func claimReq(t *testing.T, nodeID string, m *pb.HubClaimUser) *pb.Envelope {
@@ -112,8 +120,8 @@ func TestClaimUserDirectoryError(t *testing.T) {
 	}
 }
 
-// 连接断开：释放目录里的归属（带 gate+conn 比对，由 Dir 内部保证）
-func TestRemoveClientReleasesDirectory(t *testing.T) {
+// 连接断开：**不释放**目录（宽限期内重连路由 / 顶号归属都靠它），只记入“近期会话”
+func TestRemoveClientKeepsDirectoryAndNotesRecent(t *testing.T) {
 	dir := &fakeDir{}
 	h := New(session.New(), func() uint32 { return 1 }, "g1", nil, Options{Dir: dir})
 	client := &fakePeer{}
@@ -122,7 +130,11 @@ func TestRemoveClientReleasesDirectory(t *testing.T) {
 		Body: mustBody(t, &pb.HubCreatePlayerEntity{ConnId: "c1", UserId: "u1", EntityId: "e1"})})
 
 	h.RemoveClient("c1")
-	if len(dir.released) != 1 || dir.released[0] != "u1@g1/c1" {
-		t.Fatalf("断开时应释放目录记录: %+v", dir.released)
+	if len(dir.released) != 0 {
+		t.Fatalf("断开时不应释放目录记录（TTL 自然过期）: %+v", dir.released)
+	}
+	s, ok := h.takeRecent("c1")
+	if !ok || s.NodeID != "n1" || s.UserID != "u1" || s.EntityID != "e1" {
+		t.Fatalf("断开后应能按旧 conn 找到近期会话: %+v %v", s, ok)
 	}
 }

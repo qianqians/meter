@@ -55,6 +55,33 @@ message HubSessionReplaced {
   uint64 seq = 5;
 }
 
+// 跨节点顶号：把"新连接"交接给**当前持有该实体的节点**（hub → hub，请求/应答）。
+//
+// 为什么需要它：实体活在内存里，跨节点顶号若走"旧节点退役 + 新节点重建"，内存态就丢了
+// （只能从存储 load 回来）。交接让实体**留在属主节点**，只把连接归属搬过去：
+//   收方（属主）重新占位目录 → cancelGrace → `Entity.rebind(新conn, 新gate)`
+//   → 重发 `HubCreatePlayerEntity`（gate 据此把会话改指属主节点）→ 踢旧连接。
+// 发起方收到 ok 后**不建实体、不下发任何东西**。
+//
+// 收方拿不到实体（已退役 / 进程重启 / 没有那台 gate 的链路）→ 回 ok=false，
+// 发起方走兜底：通知收方清理残留 + 从存储重建。
+message HubSessionHandoff {
+  string user_id = 1;
+  string entity_id = 2;      // 期望接手的实体；与收方内存里的不一致就回 miss
+  string gate_name = 3;      // **新**会话所在的 gate
+  string conn_id = 4;        // **新**连接
+  uint64 seq = 5;            // 发起方占位得到的序号（收方重新占位会 +1）
+  string from_node = 6;      // 发起方节点（日志/回包寻址）
+  string entity_type = 7;    // 重发 createPlayerEntity 用的视图类型
+  bytes  content = 8;        // 同上：登录决策给的视图内容
+}
+
+message HubSessionHandoffResult {
+  bool   ok = 1;
+  string reason = 2;         // ok=false 时：no_entity / entity_mismatch / no_gate / claim_failed
+  uint64 seq = 3;            // ok=true 时：收方重新占位后的序号（发起方用它挡迟到通知）
+}
+
 message CrossCallNotify {
   string src_hub = 1;              // 发起方 hub 的标识（回发与环路检测用）
   string method = 2;               // 目标方法名（由目标节点自身分发）

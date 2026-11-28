@@ -95,7 +95,13 @@ func main() {
 		log.Printf("会话目录已启用：%s（TTL %s）", cfg.Redis.CacheURL, cfg.SessionTTL())
 	}
 
-	h := hub.New(sess, nowMs, gateName, mq, hub.Options{HeartbeatMS: heartbeatMS(cfg), Dir: dir})
+	h := hub.New(sess, nowMs, gateName, mq, hub.Options{
+		HeartbeatMS: heartbeatMS(cfg),
+		Dir:         dir,
+		// resume_token 密钥：空 = 重连关闭（本地开发默认值已给 dev 密钥，见 config.Default）
+		ResumeSecret: cfg.Client.ResumeSecret,
+		ResumeTTL:    cfg.ResumeTTL(),
+	})
 
 	// ---------- consul 注册与状态上报 ----------
 	var reg registry.Registry = registry.Nop{}
@@ -126,6 +132,7 @@ func main() {
 				"version":     "0.1.0",
 				"client_port": strconv.Itoa(clientPort),
 				"ws_path":     cfg.Listen.WSPath,
+				"client_tls":  "true", // 网关/运营侧据此下发 wss://
 			},
 		})
 		cancel()
@@ -137,7 +144,9 @@ func main() {
 		}
 	}
 
-	// ---------- 对外：WebSocket ----------
+	// ---------- 对外：WSS（只监听 TLS） ----------
+	// 2026-11-27 定：客户端一律 WSS 接入（证书来自云厂商 SSL 证书服务；本地开发用 gencert 自签）。
+	// 对内 TCP 保持明文（内网）。
 	ws := clientgate.New(h, cfg.Listen.WSPath, nowMs)
 	httpSrv := &http.Server{Addr: cfg.ClientAddr(), Handler: ws.Handler()}
 
@@ -148,7 +157,7 @@ func main() {
 	}
 	ll := logiclink.New(h, nowMs)
 
-	log.Printf("gate 启动：客户端 WS %s%s ｜ 逻辑层 TCP %s", cfg.ClientAddr(), cfg.Listen.WSPath, cfg.LogicAddr())
+	log.Printf("gate 启动：客户端 WSS %s%s（证书 %s） ｜ 逻辑层 TCP %s", cfg.ClientAddr(), cfg.Listen.WSPath, cfg.Listen.TLSCertFile, cfg.LogicAddr())
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -170,8 +179,8 @@ func main() {
 	}
 
 	go func() {
-		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Printf("WS 监听退出: %v", err)
+		if err := httpSrv.ListenAndServeTLS(cfg.Listen.TLSCertFile, cfg.Listen.TLSKeyFile); err != nil && err != http.ErrServerClosed {
+			log.Printf("WSS 监听退出: %v", err)
 		}
 	}()
 	go func() {

@@ -89,27 +89,18 @@ func (h *Hub) OnClient(connID string, env *pb.Envelope, up *pb.ClientUplink) {
 		h.stats.forwardedUp.Add(1)
 
 	case *pb.ClientUplink_Reconnect:
-		// ③ 重连：逻辑层需要旧 conn 的会话信息 + 新连接 id，才能判断"恢复还是全量重建"。
-		s, _ := h.sess.ByConn(connID) // 新连接通常还没绑会话
-		b, err := protoMarshal(&pb.GateForwardClientRequestReconnect{
-			GateName: h.gateName,
-			ConnId:   connID,
-			UserId:   s.UserID, // 可能为空（旧连接的会话已摘），由逻辑层凭 resume_token 判定
-			Content:  marshalUplinkMember(up, env),
-		})
-		if err != nil {
-			return
-		}
-		h.sendToLogic(connID, "gate.clientReconnect", pb.MsgType_MSG_REQUEST, env.GetCallbackId(), b)
-		h.stats.forwardedUp.Add(1)
+		// ③ 重连：先验 resume_token（gate 无状态验签——旧会话可能已经不在内存里），
+		// 再找旧会话所属的逻辑节点，把判定权交给它。
+		h.handleReconnect(connID, env, body.Reconnect)
 
 	case *pb.ClientUplink_Heartbeat:
 		// 框架消息，gate 直接答：逻辑层不处理它（server.ts 的 clientUplink 只认 logout）。
 		// 多一跳没有任何收益，而这里多一跳就是每条心跳都要过一遍内网。
 		h.answerHeartbeat(connID, env, body.Heartbeat)
 
-	case *pb.ClientUplink_Logout, *pb.ClientUplink_Ack:
-		// 其余框架消息：原样交给逻辑层（gate 不解释）
+	case *pb.ClientUplink_Logout:
+		// 登出走逻辑层（存档与离线流程是逻辑层的事）；heartbeat 已在上面 gate 直接答。
+		// 原样交给逻辑层（gate 不解释）
 		h.sendToLogic(connID, "gate.clientUplink", env.GetMsgType(), env.GetCallbackId(), env.GetBody())
 		h.stats.forwardedUp.Add(1)
 

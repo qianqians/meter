@@ -9,7 +9,7 @@
 //   gate.clientRequest    → 按 entity_id 分派（REQUEST 回包 / NOTIFY 不回），entity 不存在回 NOT_FOUND
 //   gate.clientResponse   → 配对实体的在途 rpcRequest
 //   gate.clientDisconnect → 销毁玩家实体 + 从所有组退组
-//   gate.clientUplink     → logout 钩子（heartbeat/ack 是框架消息，P0 忽略）
+//   gate.clientUplink     → logout 钩子（heartbeat 是框架消息，gate 直接答）
 //
 // 下行直接复用 transport（envelope 字节，与 rpc.ts 的 Transport 同形状），
 // 真连接由 gatelink.ts 提供（TCP + 帧 + logic.hello 握手）。
@@ -25,6 +25,7 @@ import {
   ClientResponseHubSchema,
   ClientNotifyHubSchema,
   GateForwardClientRequestServiceSchema,
+  GateForwardClientRequestReconnectSchema,
   HubClaimUserSchema,
 } from './gen/logic_gate_pb';
 import {
@@ -33,7 +34,7 @@ import {
   HubCreatePlayerEntitySchema,
   HubKickOffClientSchema,
 } from './gen/gate_logic_pb';
-import { HubSessionReplacedSchema } from './gen/logic_logic_pb';
+import { HubSessionHandoffResultSchema, HubSessionHandoffSchema, HubSessionReplacedSchema } from './gen/logic_logic_pb';
 import { ErrorCodeSchema } from './gen/common_pb';
 import { Entity, envelopeBytes, forwardCallClient, ERR, RpcError, type CallContext, type DestroyReason } from './entity';
 import { Group, type ViewContent } from './group';
@@ -107,10 +108,17 @@ export interface LogicServerOptions {
   /** 组视图内容（怎么把实体序列化给客户端看）。 */
   view?: ViewContent;
   /**
+   * 断线宽限期（毫秒）：掉线后实体保留这么久，期间 Reconnect 无感续玩；
+   * 超窗或被顶号才退役。默认 30s，0 = 掉线立即退役。见 core/SPEC.md「会话与顶号」。
+   */
+  graceMs?: number;
+  /**
    * 节点总线（可选）。有它才做**跨节点**顶号：新登录落在别的节点时，通过目录找到旧节点，
    * 发一条 `HubSessionReplaced` 让它退役旧实体。没有它 = 单节点部署，行为与 S1 一致。
    */
   bus?: NodeBus;
+  /** 节点间请求超时（毫秒，默认 2000）。顶号交接走它——超时就退回落库重建。 */
+  nodeRequestMs?: number;
 }
 
 export interface LogicServerStats {
@@ -127,6 +135,18 @@ export interface LogicServerStats {
   unknownEntity: number;
   badEnvelope: number;
   disconnects: number;
+  /** 宽限期内重连成功的次数（复用旧实体 + 全量重同步）。 */
+  reconnects: number;
+  /** 重连请求到达但实体已不在（超窗退役 / 被顶）→ 踢回完整登录。 */
+  reconnectMissed: number;
+  /** 跨节点顶号：本节点把登录**交接**给了属主节点（没有重建，内存态保留）。 */
+  handoffs: number;
+  /** 跨节点顶号：本节点作为属主**接下了**别人的交接（rebind 了在内存里的实体）。 */
+  handoffsIn: number;
+  /** 交接没成（属主没有实体 / 没有 gate 链路 / 超时）→ 退回落库重建。 */
+  handoffMissed: number;
+  /** 节点间请求超时（顶号交接走这条）。 */
+  nodeTimeouts: number;
 }
 
 export function createLogicServer(opts: LogicServerOptions) {
@@ -139,7 +159,8 @@ export function createLogicServer(opts: LogicServerOptions) {
   const groups = new Map<string, Group>();
   const stats: LogicServerStats = {
     logins: 0, rebinds: 0, loginRejected: 0, unknownEntity: 0, badEnvelope: 0, disconnects: 0,
-    unknownGate: 0, claimFailed: 0, replacedByOther: 0,
+    unknownGate: 0, claimFailed: 0, replacedByOther: 0, reconnects: 0, reconnectMissed: 0,
+    handoffs: 0, handoffsIn: 0, handoffMissed: 0, nodeTimeouts: 0,
   };
 
   const links = new Map(opts.gates.map((g) => [g.name, g.transport]));
@@ -199,6 +220,76 @@ export function createLogicServer(opts: LogicServerOptions) {
     });
   }
 
+  // ---------------- 节点间请求/应答（走同一条 NodeBus） ----------------
+  //
+  // 总线本身只有 publish/subscribe（一条消息发给一个 subject）。请求/应答靠信封自带的
+  // callback_id：发 MSG_REQUEST 到 `hub_{目标}_mq`，对方把 MSG_RESPONSE 发回
+  // `hub_{自己}_mq`，这里按 callback_id 配对。超时即"对方没答"——调用方必须能自己兜底
+  // （顶号交接超时就退回重建，不能把玩家卡在登录里）。
+
+  /** 在途节点请求：callback_id → 等待方。 */
+  const nodePending = new Map<number, {
+    resolve: (env: { status: number; body: Uint8Array }) => void;
+    reject: (err: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }>();
+  let nextNodeCallback = 1;
+  /** 节点间请求的超时（默认 2s，可用 `nodeRequestMs` 覆盖）。 */
+  const nodeRequestMs = opts.nodeRequestMs ?? 2_000;
+
+  function requestNode(
+    target: string, method: string, body: Uint8Array, timeoutMs = nodeRequestMs,
+  ): Promise<{ status: number; body: Uint8Array }> {
+    if (!opts.bus) return Promise.reject(new Error('没有节点总线'));
+    const bus = opts.bus;
+    const callbackId = nextNodeCallback++;
+    if (nextNodeCallback > 0xffffffff) nextNodeCallback = 1;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        nodePending.delete(callbackId);
+        stats.nodeTimeouts++;
+        reject(new Error(`节点 ${target} 没在 ${timeoutMs}ms 内回 ${method}`));
+      }, timeoutMs);
+      nodePending.set(callbackId, { resolve, reject, timer });
+      bus.publish(ticketSubject(target),
+        envelopeBytes(MsgType.MSG_REQUEST, method, callbackId, 0, body));
+    });
+  }
+
+  /**
+   * 顶号交接：请属主节点把实体 rebind 到新连接。
+   * 返回 undefined = 对方没接（没有实体 / 没那条 gate 链路 / 没应答）→ 调用方走重建。
+   */
+  async function handoffToOwner(
+    ownerNode: string,
+    m: { userId: string; entityId: string; gateName: string; connId: string; seq: bigint; entityType: string; content: Uint8Array },
+  ): Promise<{ seq: bigint } | undefined> {
+    try {
+      const rsp = await requestNode(ownerNode, 'hub.sessionHandoff',
+        toBinary(HubSessionHandoffSchema, create(HubSessionHandoffSchema, {
+          userId: m.userId,
+          entityId: m.entityId,
+          gateName: m.gateName,
+          connId: m.connId,
+          seq: m.seq,
+          fromNode: nodeId,
+          entityType: m.entityType,
+          content: m.content,
+        })));
+      if (rsp.status !== 0) return undefined;
+      const result = fromBinary(HubSessionHandoffResultSchema, rsp.body);
+      if (!result.ok) {
+        stats.handoffMissed++;
+        return undefined;
+      }
+      return { seq: result.seq };
+    } catch {
+      // 超时/总线不通：属主可能已经不在了，按 miss 处理（重建能登进去，比卡住好）
+      stats.handoffMissed++;
+      return undefined;
+    }
+  }
+
   function onOwnerInfo(callbackId: number, status: number, body: Uint8Array): void {
     const p = claimPending.get(callbackId);
     if (!p) return; // 迟到 / 已超时：丢弃
@@ -236,22 +327,75 @@ export function createLogicServer(opts: LogicServerOptions) {
   }
 
   /**
-   * 销毁实体：退组 → 业务钩子（带原因）→ 清方法表与在途请求。
+   * 销毁实体：退组 → 业务钩子（带原因）→ 持久化挂载的文档 → 清方法表与在途请求。
    * 幂等：实体已经不在表里时返回 false，钩子不会跑第二次。
+   * 存档是异步的 fire-and-forget（记入 pendingSaves，停机会等它）；失败只记日志——
+   * 退役路径不能被存储故障拖住（下次登录 load 旧值，丢的是这段未落盘的窗口，取舍见 SPEC）。
    */
   function destroyEntity(id: string, reason: DestroyReason = 'disconnect'): boolean {
     const e = entities.get(id);
     if (!e) return false;
+    cancelGrace(id);
     for (const g of groups.values()) {
       g.leave(e);
     }
     opts.onPlayerDestroy?.(e, reason);
+    trackSave(e);
     e.destroy(reason);
     entities.delete(id);
     if (e.userId !== undefined && byUser.get(e.userId) === e) {
       byUser.delete(e.userId);
     }
     return true;
+  }
+
+  /** 在途存档（停机要等它们落地）。 */
+  const pendingSaves = new Set<Promise<void>>();
+
+  function trackSave(e: Entity): void {
+    const p = e.persistDocument().catch((err: unknown) => {
+      console.error?.(`[core] 实体 ${e.id} 存档失败:`, err);
+    });
+    pendingSaves.add(p);
+    void p.finally(() => pendingSaves.delete(p));
+  }
+
+  /** 停机全量落盘用：等这一份存档真正完成（不是 fire-and-forget）。 */
+  async function trackSaveAndWait(e: Entity): Promise<void> {
+    try {
+      await e.persistDocument();
+    } catch (err) {
+      console.error?.(`[core] 实体 ${e.id} 停机存档失败:`, err);
+    }
+  }
+
+  // ---------------- 断线宽限期与重连 ----------------
+
+  /** entityId → 宽限期计时器。掉线不再立即退役：窗口内重连无感续玩，超窗才真退役。 */
+  const graceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const graceMs = opts.graceMs ?? 30_000;
+
+  function cancelGrace(entityId: string): void {
+    const t = graceTimers.get(entityId);
+    if (t !== undefined) {
+      clearTimeout(t);
+      graceTimers.delete(entityId);
+    }
+  }
+
+  /** 掉线：挂宽限期计时器（graceMs=0 时立即退役）。重连/顶号/重复登录会取消它。 */
+  function onDisconnected(entityId: string): void {
+    if (graceMs <= 0) {
+      destroyEntity(entityId, 'disconnect');
+      return;
+    }
+    cancelGrace(entityId); // 重复断开通知（不会发生，但防御）：重挂计时器
+    const t = setTimeout(() => {
+      graceTimers.delete(entityId);
+      destroyEntity(entityId, 'disconnect');
+    }, graceMs);
+    t.unref?.(); // 计时器不该拖住进程退出
+    graceTimers.set(entityId, t);
   }
 
   /** 通知 gate 绑定会话并下发 CreatePlayerEntity（登录成功与顶号复用共用）。 */
@@ -339,9 +483,15 @@ export function createLogicServer(opts: LogicServerOptions) {
           kick(fwd.connId, fwd.gateName || fromGate, ERR.BAD_FRAME, 'login body 解不开');
           return;
         }
-        // 登录消息自己带 gate_name（客户端在"哪台 gate 的哪条连接上"），以它为准；
-        // 老客户端/测试没填时退回到"这条链路对应的 gate"。
+        // 登录消息自己带 gate_name（客户端在“哪台 gate 的哪条连接上”），以它为准；
+        // 老客户端/测试没填时退回到“这条链路对应的 gate”。
         const gateName = fwd.gateName || fromGate;
+        // 停机中：拒新登录（现有会话继续跑到 fence 落地）。
+        if (shuttingDown) {
+          stats.loginRejected++;
+          kick(fwd.connId, gateName, ERR.TARGET_BUSY, '节点正在停机');
+          return;
+        }
         const decision = opts.onLogin(login, { connId: fwd.connId, gateName });
         if (!decision.ok) {
           stats.loginRejected++;
@@ -363,9 +513,27 @@ export function createLogicServer(opts: LogicServerOptions) {
           return;
         }
         const prev = claim.prev;
+        // ---- 跨节点顶号：交接给**持有该实体的节点**，而不是让它退役重建 ----
+        // 实体活在内存里，重建就等于把内存态丢掉（只能从存储 load 回来）。交接让属主节点
+        // 自己 rebind 到新连接——客户端表现与同节点顶号一致。
         if (prev && prev.nodeId !== nodeId && opts.bus) {
-          // 旧实体还在**别的节点**上：通知它退役（它自己踢旧连接 + 跑 destroyed 钩子）。
-          // 状态不搬（存储模块还没写），所以跨节点是"退役 + 重建"。
+          const handoff = await handoffToOwner(prev.nodeId, {
+            userId: decision.userId,
+            entityId: decision.entityId, // 与属主内存里的不一致时它会回 miss
+            gateName,
+            connId: fwd.connId,
+            seq: claim.seq,
+            entityType: decision.entityType,
+            content: decision.content,
+          });
+          if (handoff) {
+            // 属主节点已 rebind + 重发 createPlayerEntity（gate 据此把会话改指过去）+ 踢旧连接。
+            // 本节点**什么都不建**；只把序号对齐，免得迟到的接管通知又踢一次。
+            sessionSeq.set(decision.userId, handoff.seq);
+            stats.handoffs++;
+            return;
+          }
+          // miss（属主已经没有这个实体）：让它清理残留，本节点走兜底重建。
           opts.bus.publish(ticketSubject(prev.nodeId), envelopeBytes(MsgType.MSG_NOTIFY, 'hub.sessionReplaced', 0, 0,
             toBinary(HubSessionReplacedSchema, create(HubSessionReplacedSchema, {
               userId: decision.userId,
@@ -381,6 +549,9 @@ export function createLogicServer(opts: LogicServerOptions) {
         //    只换 connId 并重发 createPlayerEntity。旧连接由 gate 挤掉。
         const sameId = entities.get(decision.entityId);
         if (sameId && sameId.userId === decision.userId) {
+          // 复用旧对象（可能是掉线宽限期内的新登录，也可能是别处顶号后回到本节点）。
+          // 宽限期计时器取消：实体重新有主了。
+          cancelGrace(decision.entityId);
           sameId.rebind(fwd.connId, gateName);
           stats.rebinds++;
           announcePlayer(gateName, fwd.connId, decision.userId, sameId.id, sameId.type, decision.content);
@@ -452,15 +623,20 @@ export function createLogicServer(opts: LogicServerOptions) {
         const body = fromBinary(ClientDisconnectSchema, env.body);
         stats.disconnects++;
         if (body.entityId) {
-          // 错误码 4 = DUPLICATE_LOGIN：这条断开是顶号引起的，不是掉线。
-          const reason: DestroyReason = body.error?.code === ERR.DUPLICATE_LOGIN ? 'replaced' : 'disconnect';
-          destroyEntity(body.entityId, reason);
+          // 错误码 4 = DUPLICATE_LOGIN：这条断开是顶号引起的，立即退役（没有重连可言）。
+          // 普通掉线挂宽限期计时器：窗口内重连无感续玩，超窗才退役（onDisconnected）。
+          if (body.error?.code === ERR.DUPLICATE_LOGIN) {
+            destroyEntity(body.entityId, 'replaced');
+          } else {
+            onDisconnected(body.entityId);
+          }
         }
         return;
       }
 
       case 'gate.clientUplink': {
-        // 框架消息透传（logout / heartbeat / ack）。P0 只把 logout 的 reason 给业务，其余忽略。
+        // 框架消息透传（logout / heartbeat）。heartbeat 已由 gate 直接回，正常不会到这里；
+        // 只把 logout 的 reason 给业务，其余忽略。
         // 已知缺口：clientUplink 是原样透传，协议里没带 conn_id——要按连接定位时得改 logic_gate.proto
         // （连接的权威清理路径是 gate.clientDisconnect，logout 只是业务通知）。
         try {
@@ -474,9 +650,40 @@ export function createLogicServer(opts: LogicServerOptions) {
         return;
       }
 
-      case 'gate.clientReconnect':
-        // 重连恢复（凭 resume_token 判定恢复/全量重建）——P0 计数不处理。
+      case 'gate.clientReconnect': {
+        // 宽限期内重连：验签在 gate（无状态），这里只判定「实体还在不在」。
+        const fwd = fromBinary(GateForwardClientRequestReconnectSchema, env.body);
+        const gateName = fwd.gateName || fromGate;
+        const e = fwd.userId ? byUser.get(fwd.userId) : undefined;
+        if (!e || e.connId === undefined) {
+          // 实体已退役（超窗）或被顶：踢线，客户端退回完整 Login。
+          stats.reconnectMissed++;
+          kick(fwd.connId, gateName, ERR.NOT_AUTHED, '会话已过期，请重新登录');
+          return;
+        }
+        // 重新占位目录（把旧 conn 换成新 conn）：与登录同一条 Lua。
+        // 失败照田拒绝——目录是「不能有两个写者」的前提。
+        try {
+          const claim = await claimUser(e.userId!, e.id, gateName, fwd.connId);
+          sessionSeq.set(e.userId!, claim.seq);
+        } catch (err) {
+          stats.claimFailed++;
+          kick(fwd.connId, gateName, ERR.UNKNOWN, err instanceof Error ? err.message : String(err));
+          return;
+        }
+        cancelGrace(e.id);
+        e.rebind(fwd.connId, gateName);
+        stats.reconnects++;
+        // 全量重同步：重发 CreatePlayerEntity（自己的视图）+ 所在组的全部远程实体。
+        announcePlayer(gateName, fwd.connId, e.userId!, e.id, e.type, opts.view ? opts.view(e) : new Uint8Array(0));
+        for (const g of groups.values()) {
+          if (!g.list().includes(e)) continue;
+          for (const o of g.list()) {
+            if (o !== e) o.createRemoteTo(e, opts.view ? opts.view(o) : new Uint8Array(0));
+          }
+        }
         return;
+      }
 
       default:
         // 未知路由方法：只有来自 gate 的固定集合才该出现在这条链路上
@@ -522,11 +729,78 @@ export function createLogicServer(opts: LogicServerOptions) {
       stats.badEnvelope++;
       return;
     }
-    if (env.method !== 'hub.sessionReplaced') {
-      stats.badEnvelope++;
+    // **先**解回包：应答的 method 是回显的（hub.sessionHandoff），按 method 分发会把它
+    // 当成一条新请求——两个节点就会互相回包打乒乓（e2e 之外的单测踩过）。
+    if (env.msgType === MsgType.MSG_RESPONSE) {
+      const p = nodePending.get(env.callbackId);
+      if (!p) { stats.badEnvelope++; return; }
+      nodePending.delete(env.callbackId);
+      clearTimeout(p.timer);
+      p.resolve({ status: env.status, body: env.body });
       return;
     }
-    onSessionReplaced(fromBinary(HubSessionReplacedSchema, env.body));
+
+    switch (env.method) {
+      case 'hub.sessionReplaced':
+        onSessionReplaced(fromBinary(HubSessionReplacedSchema, env.body));
+        return;
+      case 'hub.sessionHandoff':
+        await onSessionHandoff(env.callbackId, fromBinary(HubSessionHandoffSchema, env.body));
+        return;
+      default:
+        stats.badEnvelope++;
+        return;
+    }
+  }
+
+  /**
+   * 收到别人的顶号交接请求（本节点是**属主**）：把实体 rebind 到新连接并重发实体视图。
+   *
+   * 三条前置都不满足就回 miss，让发起方走重建：
+   *   ① 内存里还有这个实体且 id 对得上（已退役 / 进程重启 → 没有）；
+   *   ② 有**新会话所在 gate** 的链路（没有就发不出 createPlayerEntity，gate 就不会绑会话）；
+   *   ③ 目录重新占位成功（跨节点"不能有两个写者"的前提）。
+   */
+  async function onSessionHandoff(callbackId: number, m: {
+    userId: string; entityId: string; gateName: string; connId: string;
+    seq: bigint; fromNode: string; entityType: string; content: Uint8Array;
+  }): Promise<void> {
+    const reply = (result: { ok: boolean; reason?: string; seq?: bigint }) => {
+      if (!opts.bus) return;
+      opts.bus.publish(ticketSubject(m.fromNode || opts.nodeId),
+        envelopeBytes(MsgType.MSG_RESPONSE, 'hub.sessionHandoff', callbackId, 0,
+          toBinary(HubSessionHandoffResultSchema, create(HubSessionHandoffResultSchema, {
+            ok: result.ok,
+            reason: result.reason ?? '',
+            seq: result.seq ?? 0n,
+          }))));
+    };
+
+    const e = byUser.get(m.userId);
+    if (!e) { reply({ ok: false, reason: 'no_entity' }); return; }
+    if (e.id !== m.entityId) { reply({ ok: false, reason: 'entity_mismatch' }); return; }
+    if (!links.has(m.gateName)) { reply({ ok: false, reason: 'no_gate' }); return; }
+
+    let seq: bigint;
+    try {
+      seq = (await claimUser(m.userId, e.id, m.gateName, m.connId)).seq;
+    } catch {
+      reply({ ok: false, reason: 'claim_failed' });
+      return;
+    }
+    sessionSeq.set(m.userId, seq);
+
+    // 旧连接必须踢掉，否则它还在往旧会话里发上行（两个写者）。
+    if (e.connId !== undefined && e.gateName !== undefined) {
+      kick(e.connId, e.gateName, ERR.DUPLICATE_LOGIN, '该账号已在别处登录');
+    }
+    cancelGrace(e.id);
+    e.rebind(m.connId, m.gateName);
+    stats.rebinds++;
+    stats.handoffsIn++;
+    // 重发实体视图：gate 收到 hub.createPlayerEntity 就把会话绑到**本节点**并回 LoginResult。
+    announcePlayer(m.gateName, m.connId, m.userId, e.id, m.entityType || e.type, m.content);
+    reply({ ok: true, seq });
   }
 
   const disposeBus = opts.bus?.subscribe(ticketSubject(nodeId), (body) => {
@@ -538,6 +812,9 @@ export function createLogicServer(opts: LogicServerOptions) {
       void dispatch(bytes, gate.name);
     });
   }
+
+  /** 停机中：拒新登录（幂等，重复调用无事）。 */
+  let shuttingDown = false;
 
   return {
     nodeId,
@@ -553,6 +830,32 @@ export function createLogicServer(opts: LogicServerOptions) {
     kick,
     /** 退订节点总线（测试与优雅退出用）。 */
     dispose: () => disposeBus?.(),
+    /**
+     * 优雅停机：拒新登录 → 等所有实体在途调用落地（fence）→ **全量落盘**（挂了 document 的
+     * 实体全部 `save()`，不等周期）→ 退役全部实体（onPlayerDestroy 钩子照跑）→ 退总线。
+     * **不在这里断 gate 链路、不关存储连接**：那两样由调用方（main.ts，握着 socket 与驱动）做。
+     * 重复调用幂等。
+     */
+    shutdown: async (): Promise<void> => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      // 宽限期计时器全部取消：停机时不再有“稍后退役”，现在就退役。
+      for (const id of [...graceTimers.keys()]) cancelGrace(id);
+      for (const p of nodePending.values()) {
+        clearTimeout(p.timer);
+        p.reject(new Error('节点停机'));
+      }
+      nodePending.clear();
+      await Promise.allSettled([...entities.values()].map((e) => e.fence()));
+      // 先把在途的退役存档等完，再全量落盘（避免两份并发写同一文档撞版本）。
+      await Promise.allSettled([...pendingSaves]);
+      await Promise.allSettled([...entities.values()].map((e) => trackSaveAndWait(e)));
+      for (const e of [...entities.values()]) {
+        destroyEntity(e.id, 'disconnect');
+      }
+      await Promise.allSettled([...pendingSaves]);
+      disposeBus?.();
+    },
   };
 }
 

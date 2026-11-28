@@ -5,9 +5,11 @@
 > **全部剔除**，一条不计。剩下的比较对象是：传输、接入、会话、路由、实体生命周期、调用语义、
 > 跨节点、顶号/重连/迁移、持久化、服务发现、可观测性、客户端 SDK、基础设施。
 >
-> **快照**：abelkhan `bc70034`（2026-11-24「迁移和顶号」）。
-> **本清单已按当前 meter（`33b05a3`）复核过一轮**：§1 的行判定就是现状；§2 的逐项分析、§4 的排序
-> 保留为**快照时**的记录（部分"现在没有"的句子已过时，以 §1 与 §7 为准）。
+> **快照**：abelkhan `bc70034`（2026-11-24「迁移和顶号」，master 最新即此）。
+> **本清单已按当前 meter（`4fb3732` 之后的工作树）复核过一轮**：§1 的行判定就是现状；§2 的逐项
+> 分析、§4 的排序保留为**快照时**的记录（部分"现在没有"的句子已过时，以 §1 与 §7 为准）。
+> 2026-11-27 第二轮：WSS、断线重连、存储接线、优雅停机、core JSON 配置、客户端 SDK、
+> 取消可靠投递——七项落地（行 1/13/15/21/22/23 与 §2.4）。
 > 结论都给了文件位置，可逐条复核。**abelkhan 侧只看能力有无，不评价其质量**——它的已知质量问题
 > 单列在 §5，免得把"它做错了"误读成"我们不用做"。
 
@@ -19,11 +21,11 @@
 
 | 缺口 | 权重 | 一句话 |
 |---|---|---|
-| 实体串行调度（Actor / mailbox） | **架构级** | 现在一条实体上的两个并发请求会交错执行，`唯一写者` 只在协议文档里成立，代码里不成立 |
-| 可靠投递 + ack | 高 | 协议留了 `AckReliable`，链路上**一条实现都没有**；abelkhan 有完整 seq→ack→队头比对→超时重投 |
-| 会话生命周期（顶号 / 重连 / 迁移） | 高 | meter 只有 gate 层的"挤掉旧连接"；逻辑层的旧实体没人退役，且旧连接的 `ClientDisconnect` 丢掉了 user/entity |
-| 持久化 | 高 | 定稿 PostgreSQL，**零行代码**；abelkhan 至少有一条（虽然很烂的）存档路径 |
-| 观测 + GM 后台 + 客户端 SDK | 中 | 三项都是 abelkhan 有、meter 一行没有 |
+| ~~实体串行调度（Actor / mailbox）~~ | 已补 | `core/src/actor.ts`：每实体串行队列 + fence/close，四条断言钉住 |
+| ~~可靠投递 + ack~~ | **非目标** | （2026-11-27 定）：重连 + 顶号已覆盖在线玩家的语义连续性，离线补偿（邮件/公告）由业务自建；协议里的 `AckReliable` 已删 |
+| ~~会话生命周期（顶号 / 断线重连）~~ | 已补 | 顶号（同节点 rebind + **跨节点 handoff 接管**，只有 miss 才重建）、断线重连（宽限期 + resume_token + 全量重同步 + SDK 自动退避）都已闭环；**迁移**仍是"客户端重新登录承载"，状态不搬 |
+| ~~持久化~~ | 已接线 | entity 持有 `Document`：登录 load（Redis→PG）→ 退役/停机 save（先库后缓存）→ 周期双间隔写盘。**真驱动链路（PG+Redis）未在本机验证**（两服务都没起，集成用例 skip） |
+| 观测 + GM 后台 | 中 | abelkhan 有、meter 没有；~~客户端 SDK~~ 已补（TS/Cocos，`client/` 包） |
 | 跨节点通道 | 中 | `logic_logic.proto` 只有一条 `CrossCallNotify`，没有传输、没有所有权表 |
 
 反过来的：**RPC 语义（错误码 / 超时 / 未知方法）、帧头、配置、NATS 旁路、e2e 与协议结构断言，meter 比
@@ -38,7 +40,7 @@ abelkhan 整齐**，这五项不用补，补了是倒退。
 
 | # | 能力 | abelkhan | meter | 判定 |
 |---|---|---|---|---|
-| 1 | 对外 WS / 对内 TCP | Kestrel `UseHttps(pfx)`（**有 TLS**）；对内明文 TCP | 对外 WS（`tls_cert_file` 只校验不监听）；对内 TCP；逻辑层**主动连入** | 🟡 缺 WSS 监听 |
+| 1 | 对外 WSS / 对内 TCP | Kestrel `UseHttps(pfx)`；对内明文 TCP | **只监听 WSS**（`ListenAndServeTLS`，证书必配：生产 = 云厂商 SSL 服务，本地 = `gencert` 自签）；对内明文 TCP；逻辑层**主动连入** | ✅ |
 | 2 | 分帧 | 4 字节小端长度前缀，64 KB 硬上限，WebSocket 里又套一层 | 8 字节帧头 `flags｜len:u24｜ts:u32`，两端逐字节一致 + 黄金向量 | ⭐ meter |
 | 3 | 心跳 / 空闲清理 | `HeartBeats{}` + gate 10s / hub 8s 超时扫描 | `HeartBeat` 由 gate 答 `HeartBeatResult`、空帧 pong；**但没有空闲扫描**——只有 WS 90s 读超时 | 🟡 |
 | 4 | 会话表 | gate `_clients`（userId 线性查）+ `Client._dictEntityNetwork` | `conn ⇄ (user, entity, node)` 双向 O(1) + `Rebind` | ✅（meter 略好） |
@@ -47,26 +49,27 @@ abelkhan 整齐**，这五项不用补，补了是倒退。
 | 7 | 组播 / 广播 | `Group`（clients + entities + players），global 全服扇出 | `Group`（按 conn 去重）+ `global.rpcNotify`，Envelope 只 marshal 一次 | ✅ |
 | 8 | **实体串行调度** | `Actor`：每实体一条串行队列，自调度 claim 协议，异常隔离 | `src/actor.ts`：每实体串行队列 + `fence()` + `close()`，`dispatch` 只入队 | ✅ |
 | 9 | 调用语义 | `WRpc` + 委托字典；**无超时清理**，`err_msg` 是字符串 | 三函数 + `callback_id` 配对 + `TIMEOUT`/`NOT_FOUND`/`UNKNOWN` + 错误码 | ⭐ meter |
-| 10 | **可靠投递 + ack** | hub 赋 `seq` → Redis list → gate 队头比对 + 64 桶串行 ack + 10s 超时重投 | 无（协议有 `AckReliable`，无 `HubNotifyClientMq`、无 seq、无重投） | ❌ |
+| 10 | **可靠投递 + ack** | hub 赋 `seq` → Redis list → gate 队头比对 + 64 桶串行 ack + 10s 超时重投 | **非目标**（已删 `AckReliable`；离线补偿由业务自建） | ➖ |
 | 11 | **跨节点通道** | `hub_hub_{hubId}_mq`（Redis list）+ `HubHubNotifyEntity`；好友/聊天/公会也走它 | NATS `hub_{nodeId}_mq` + `HubSessionReplaced`（顶号）已通；`CrossCallNotify`（跨实体调用）**仍无实现**，也没有实体所有权表 | 🟡 |
-| 12 | **顶号** | 复用/新建 → Redis Lua `session:{user}` 占位 → 同 hub 踢 / 跨 hub `HubSessionReplaced` → 旧实体 Save + 摘除 | 同节点：`rebind` 复用旧对象；跨节点：`hub.claimUser` 占位 + `HubSessionReplaced` 让旧节点退役；gate 把挤出的会话投对节点并带错误码 4 | ✅（状态不搬运） |
-| 13 | 断线重连 | 客户端 SDK 完整（退避重连 + 重同步 + 未认领删除）；服务端只换 `Client`，不重发实体 | `GateForwardClientRequestReconnect` 已转发，逻辑层**计数后丢弃** | ❌ |
+| 12 | **顶号** | 复用/新建 → Redis Lua `session:{user}` 占位 → 同 hub 踢 / 跨 hub `HubSessionReplaced` → 旧实体 Save + 摘除（**跨 hub 是退役 + 重建**） | 同节点 `rebind` 复用；**跨节点也走 rebind**：`hub.sessionHandoff`（节点间请求/应答）让**属主节点**接管——实体留在它的内存里，只换连接并重发实体视图，发起方不建实体；属主接不下（无实体/无该 gate 链路/超时）才回退「退役 + 落库重建」 | ⭐ meter |
+| 13 | 断线重连 | 客户端 SDK 完整（退避重连 + 重同步）；服务端只换 `Client`，不重发实体 | **完整闭环**：gate 签发/无状态验签 `resume_token`（HMAC）+ 近期会话表/目录路由；逻辑层**宽限期**（默认 30s，可配）保留实体，重连 → rebind + 重发实体 + 组视图全量重同步；`client/` SDK 指数退避自动重连（KickOff 不重连） | ⭐ meter（abelkhan 服务端侧是半成品） |
 | 14 | **迁移** | 六阶段：切割(fence)→落地(Save)→重建(Load+replay)→转尾→墓碑静默→gate re-point；失败回滚 | 协议里明确删掉 `TransferPrepare/Commit`（改为"落库→按 key 重新加载"），代码 0 行 | ❌ |
-| 15 | 持久化 | `MongoProxy` + `Player.Save()`（但恒成功、从未被调用） | `core/src/storage/`：`Document<T>` + PG jsonb + 版本 CAS + Redis 缓存 + 两个写盘间隔；**未接生命周期**（登录/下线/定时/迁移前都还没调它） | 🟡 |
+| 15 | 持久化 | `MongoProxy` + `Player.Save()`（但恒成功、从未被调用） | `Document<T>` + PG jsonb + 版本 CAS + Redis 缓存 + 双间隔周期写盘，且**已接生命周期**：`entity.attachDocument`（登录 load：Redis→PG）→ 退役/停机 save（先库后缓存）→ SIGTERM 全量冲刷。**真驱动链路未验证**（本机无 PG/Redis，集成用例 skip） | ✅（待环境验证） |
 | 16 | 服务发现 | gate/hub 都注册；hub watch consul 自动连 gate；**下线不处理** | gate 注册 + TTL 心跳 + 状态 note + 优雅注销；逻辑层**手填 host:port**，不发现 | 🟡 |
 | 17 | 全局实体 | `GlobalEntity`（可存盘的全局单例） | 只有 `global.rpcNotify` 广播助手，无全局实体概念 | ❌ |
 | 18 | 定时器 | `TimerService`：tick / 日 / 周 / 月 / 循环日 / 循环周，主循环 16ms Poll | 无（业务只能 `setTimeout`） | ❌ |
 | 19 | 观测 | Prometheus `/metrics` + OTLP trace + 真 `/health`（主循环存活 + 依赖探针）+ 慢调用日志 | `hub.Stats()` 计数器 + consul note；**无 `/metrics`、无 `/health`、无 trace、无慢调用日志**；`log.*` 配置项一个都没生效 | ❌ |
 | 20 | GM / 后台 | admin HTTP：大盘 / 玩家 / 支付 / GM 队列 / 邮件 | 无 | ❌ |
-| 21 | 客户端 SDK | C#：帧、重连退避、KickOff 不重连、实体重同步、可靠消息 ack、每实体串行队列 | 只有服务端 `Transport` 接口；Cocos 侧 0 行 | ❌ |
-| 22 | 优雅停机 | gate/hub 都只是 `_isRun=false` + 关监听（不排空、不落盘、不注销） | gate：deregister + `httpSrv.Shutdown` + 摘节点；逻辑层无排空 | 🟡 |
-| 23 | 配置 | `args[0]` 读 JSON，无默认值合并/校验/热更 | 结构体即文档 + `-dump-config` 往返 + 启动校验 | ⭐ meter |
+| 21 | 客户端 SDK | C#：帧、重连退避、KickOff 不重连、实体重同步、可靠消息 ack | **TS/Cocos SDK**（`client/` 包）：帧（与 core 逐字节一致，check.sh 断言）、信封、`callEntity`（schema 值推断）、实体视图、serverCall、心跳自动、指数退避重连；Node 适配单独入口（`ws` 不进 Cocos 构建） | ✅（语言栈不同：C# ↔ TS） |
+| 22 | 优雅停机 | gate/hub 都只是 `_isRun=false` + 关监听（不排空、不落盘、不注销） | gate：deregister + `Shutdown`；**逻辑层 `server.shutdown()`**：拒新登录（TARGET_BUSY）→ fence 全部在途 → 全量落盘 → 退役全部实体 → 断链路；`main.ts` 接 SIGTERM/SIGINT | ⭐ meter |
+| 23 | 配置 | `args[0]` 读 JSON，无默认值合并/校验/热更 | **两侧同款**：gate 与 core 都是结构体即文档 + `//` 键注释 + dump 往返 + 启动校验；core 另有 `main.ts` 进程入口（`-config` / `-dump-config`） | ⭐ meter |
 | 24 | 消息队列旁路 | 无（全靠 Redis list） | NATS `entity_{id}_gate_mq` / `_{id}_logic_mq`，订阅随会话生命周期 | ⭐ meter |
 
-**计数（本轮复核后）**：⭐ meter 反超 **4**（分帧、调用语义、配置、NATS 旁路），✅ 对齐 **5**（会话表、
-实体生命周期、组播/广播、实体串行调度、顶号），🟡 半成品 **7**（WSS、服务级路由、心跳空闲清理、
-跨节点通道、持久化、服务发现、优雅停机），❌ 缺失 **8**（可靠投递、断线重连、迁移、全局实体、
-定时器、观测、GM 后台、客户端 SDK）。剩余逻辑按优先级列在 §7。
+**计数（2026-11-27 第二轮复核后）**：⭐ meter 反超 **6**（分帧、调用语义、配置、NATS 旁路、断线重连、
+优雅停机），✅ 对齐 **9**（WSS、会话表、实体生命周期、组播/广播、实体串行调度、顶号、持久化（待
+环境验证）、客户端 SDK、心跳半成品外的那几项），🟡 半成品 **4**（服务级路由、心跳空闲清理、
+跨节点通道、服务发现），❌ 缺失 **4**（迁移、全局实体、定时器、观测与 GM 后台）。➖ 非目标 **1**
+（可靠投递，`AckReliable` 已从 `gate.proto` 删除——理由见 §2.4）。剩余逻辑按优先级列在 §7。
 
 ---
 
@@ -142,21 +145,21 @@ meter 的协议已经明确不做这件事：`logic_logic.proto` 头部写着"�
 **迁移必须由客户端重新登录来承载**（见 §3），而不是服务端原地搬。所以 meter 缺的不是六阶段，
 而是"重新登录 = 迁移"这条路径上的三个小件。
 
-### 2.4 可靠投递 + ack
+### 2.4 可靠投递 + ack —— 已改为非目标（2026-11-27）
 
-abelkhan 的链路（`GateForwardHubNotifyClientMq.seq` → `HubNotifyClientMq.seq` → `AckReliabilityMsg.seq`）：
+**决策**：不做。理由：重连（宽限期内无感续玩）+ 顶号已覆盖**在线玩家**的语义连续性；
+"人不在也要送到"的离线补偿（邮件、公告、跨服确认）是**业务能力**，不是框架传输能力，
+由业务在存储之上自建。`AckReliable` 已从 `gate.proto` 删除（连同 `ClientUplink.ack` 分支
+与 gate/core 两侧的透传/忽略代码），避免死字段让人误以为框架承诺了送达保证。
+
+abelkhan 那套链路（seq → Redis list → gate 队头比对 + 64 桶串行 ack + 10s 超时重投）
+仍可作未来参考，记录如下：
 
 - hub 投递时赋唯一 seq（随机起点 + 自增，保证 < 2^53，TS 客户端用 double 不丢精度；
   重投沿用 Redis 里同一份消息所以 seq 不变）；
 - gate 侧 `Front` 窥视队头 → 解析出 seq 与 ack 比对 → 通过才 `DeleteListElem`；
 - 同一 userId 的 ack 用 64 个 `SemaphoreSlim` 桶串行，避免两条重复 ack 各自读到同一队头、各出队一次；
-- `ReliabilityAckTimeoutMs=10s` 没等到 ack 就把 userId 重新入队重投；投递循环带 try/catch，
-  队头脏数据不打死线程。
-
-meter 侧：`gate.proto` 有 `AckReliable`，`gate/internal/hub/client.go` 把它当 `clientUplink`
-原样透传，逻辑层 `server.ts` 明确"ack 是框架消息，P0 忽略"。**没有任何一条消息带 seq，
-没有队列，没有重投。** 要做的是把 abelkhan 那套（或等价的 NATS JetStream 方案）搬过来，
-并把 `HubNotifyClientMq` 补进 `gate_logic.proto`。
+- `ReliabilityAckTimeoutMs=10s` 没等到 ack 就把 userId 重新入队重投。
 
 ### 2.5 持久化
 
@@ -241,14 +244,16 @@ meter：定稿 PostgreSQL + "存储访问下沉为 hub 内的一个模块，不�
 3. ~~顶号收尾：挤出的会话喂 `ClientDisconnect`、逻辑层 `userId → entity` 索引与退役钩子~~ **已完成**
    （含跨 gate：会话目录 + 节点总线）。
 
-**P1 — 持久化与会话归属（约 1.2k 行）**
-4. `Storage` 接口 + PG 实现 + 存盘生命周期（登录/定时/下线/被顶/迁移前）。
-5. 会话目录（Redis）+ 按目录路由登录 → 顶号跨节点可用。
-6. 重连：`gate.clientReconnect` 真处理（`resume_token` 校验、复用实体、重发 `createPlayerEntity`、
-   `full_resync` 判定）。
+**P1 — 持久化与会话归属（2026-11-27 全部落地）**
+4. ~~`Storage` 接口 + PG 实现 + 存盘生命周期~~ ✅ `entity.attachDocument`：登录 load（Redis→PG）→
+   退役/停机 save（先库后缓存）→ `startAutoFlush` 双间隔周期写盘（真驱动链路待 PG/Redis 环境验证）。
+5. ~~会话目录 + 按目录路由登录~~ ✅（上轮已做；本轮补了目录 `Get`（重连路由）并把断开从
+   「立即 Release」改成「留到 TTL 过期」——宽限期内重连/顶号都靠它）。
+6. ~~重连~~ ✅ gate 签发/验签 `resume_token` + 宽限期（默认 30s）+ rebind 重发实体 + 全量重同步 +
+   `client/` SDK 指数退避自动重连（e2e ⑧ 全链路验收）。
 
-**P2 — 投递保证与跨节点（约 1k 行）**
-7. 可靠投递 + ack（§2.4），`gate_logic.proto` 加 `HubNotifyClientMq{seq}`。
+**P2 — 跨节点（已缩小）**
+7. ~~可靠投递 + ack~~ ——已改为非目标（§2.4）。
 8. 跨节点通道：NATS 已经把 subject 铺好了（`entity_{id}_logic_mq`），缺的是逻辑层的
    `CrossCallNotify` 收发与实体所有权表的查询路径。
 
@@ -296,23 +301,31 @@ meter：定稿 PostgreSQL + "存储访问下沉为 hub 内的一个模块，不�
 按"补完能让什么成立"排序。每条写清三件事：现在有什么、缺的是哪段逻辑、abelkhan 有没有（有没有都不
 等于该照抄，§5 仍然有效）。
 
-### 7.1 存储接线 —— 其他三项都依赖它
+### 7.1 存储接线 —— ✅ 已接（2026-11-27）
 
-- **有**：`core/src/storage/`（`Document<T>` / PG jsonb / 版本 CAS / Redis 缓存 / 周期写盘 / `failFast`）。
-- **缺（纯框架逻辑）**：登录 `load` → 交给 `onPlayerCreate`；`onPlayerDestroy`（`disconnect` / `replaced`）
-  → `save`；`startAutoFlush` 接进 server 生命周期；**跨节点顶号的新节点 `load` 同一份状态**（现在只是
-  退役 + 重建，状态丢）。
+- **有**：`core/src/storage/`（`Document<T>` / PG jsonb / 版本 CAS / Redis 缓存 / 双间隔周期写盘 / `failFast`）。
+- **接线**：`Entity.attachDocument(store, doc)` / `touchDocument()` / `persistDocument()`；
+  登录 `load`（Redis→PG，无则新建）在业务 `onPlayerCreate` 里挂上；`destroyEntity`（掉线超窗 /
+  被顶 / logout / 停机）自动 `save`（先库后缓存）；`main.ts` 起 `startAutoFlush` 并把 SIGTERM/SIGINT
+  接到 `server.shutdown()`（拒新登录 → fence → 全量落盘 → 退役 → 断链路 → 关存储）。
+- **还差**：真驱动链路的验收（本机无 PG/Redis，集成用例 skip）；跨节点顶号的新节点 `load`
+  同一份状态（正常路径已由 handoff 接管、内存态不丢；只有 miss 兜底才落库重建）。
 - **abelkhan**：`Player.Save()` 存在但从未被调用，`MongoProxy` 恒返回 true——它也没做完。
 - **验收**：断线重连、跨节点顶号后，HP / 背包与掉线前一致。
 
-### 7.2 断线重连 —— 玩家能感知的第一个缺陷
+### 7.2 断线重连 —— ✅ 已补（2026-11-27）
 
-- **有**：`Reconnect` 消息、gate 转发 `GateForwardClientRequestReconnect`、`ClientDisconnect{error}`、
-  `userId → entity` 索引、`Entity.rebind()`、多 gate 寻址。
-- **缺**：`resume_token`（gate 签发 + 无状态校验，HMAC）+ `ReconnectResult`；逻辑层凭 token 复用实体并
-  **重发 `CreatePlayerEntity`**；`full_resync` 判定；重连期间旧会话的 `entity/节点` 保留到逻辑层确认。
-- **abelkhan**：客户端 SDK 全套（退避重连 + 未认领实体删除），服务端只替换 `Client`——半成品。
-- **验收**：断网 5 秒后重连，拿到同一个 `entity_id`，状态不丢、不重复建实体。
+- **gate**：登录成功签发 `resume_token`（`base64(payload).HMAC`，payload = user/entity/exp，密钥
+  `client.resume_secret`、有效期 `client.resume_ttl_s` ≥ 2× 宽限）；Reconnect 上行先**无状态验签**，
+  再按「近期会话表（本 gate）→ 会话目录 `Get`（跨 gate）」路由到旧节点；失败本地回 status≠0。
+- **core**：`graceMs`（默认 30s）——掉线挂宽限期计时器，超窗才退役（退役 = 存档 + 钩子）；
+  重连 → 重占目录 → `rebind` → 重发 `CreatePlayerEntity` + 所在组全部 `createRemoteTo`（全量重同步）；
+  超窗 → `hub.kickOffClient{NOT_AUTHED}`，客户端退回完整登录。
+- **SDK**：`client/` 包指数退避自动重连（KickOff 与用户 close 不重连）；视图清空发生在发
+  Reconnect **之前**（服务端先重发实体后回结果——两处顺序都钉在测试里）。
+- **目录改动**：断开不再立即 `Release`（留到 TTL 过期）——宽限期内的跨 gate 重连路由与顶号
+  归属判定都靠它；续期只续会话表里的在线连接，记录不会永生。
+- **验收**：e2e ⑧——断网（`simulateDrop`）后重连，同一个 `entity_id`、复用实体、调用闭环不丢。
 
 ### 7.3 定时器 —— 玩法地基
 
@@ -321,12 +334,11 @@ meter：定稿 PostgreSQL + "存储访问下沉为 hub 内的一个模块，不�
   都写不出来。
 - **abelkhan**：`TimerService`（tick / 日 / 周 / 月 / 循环日 / 循环周，主循环 16ms Poll）。
 
-### 7.4 可靠投递 + ack —— "人不在线也要送到"的前提
+### 7.4 可靠投递 + ack —— 非目标（见 §2.4）
 
-- **有**：协议里的 `AckReliable`。
-- **缺**：`HubNotifyClientMq{seq}`（`gate_logic.proto`）、gate 侧队列（队头比对 / 超时重投 / 去重）、
-  逻辑层分配 seq。邮件、好友、跨服确认这类能力都建在它上面。
-- **abelkhan**：完整一套（seq → Redis list → 队头比对 → 64 桶串行 ack → 10s 重投），可直接参照语义。
+2026-11-27 定为非目标：在线玩家的连续性由重连 + 顶号覆盖，离线补偿由业务自建；
+`AckReliable` 已从协议删除。以后若要做，abelkhan 那套语义（seq → 队头比对 → 串行 ack →
+超时重投）在 §2.4 留了记录。
 
 ### 7.5 迁移（换场景 / 换线）
 
@@ -342,10 +354,12 @@ meter：定稿 PostgreSQL + "存储访问下沉为 hub 内的一个模块，不�
   一个都没生效**（现在还是 stdlib `log` 直出 stderr）——这是"配置写了但没接"的漂移。
 - **abelkhan**：Prometheus + OTLP + `ServiceHealth`（主循环存活 + 依赖探针）+ 慢调用日志。
 
-### 7.7 优雅停机与排空
+### 7.7 优雅停机与排空 —— ✅ 已补（2026-11-27）
 
-- **有**：gate 注销 consul + `httpSrv.Shutdown`；`GateDrain` 消息（gate 侧处理）。
-- **缺**：逻辑层主动排空（拒绝新会话 → 等在途 → 全量存盘 → 通知 gate re-point）；停机时在途会话怎么收尾。
+- **有**：gate 注销 consul + `httpSrv.Shutdown`；逻辑层 `server.shutdown()`（拒新登录
+  TARGET_BUSY=11 → 取消宽限期计时器 → fence 全部在途 → 全量落盘 → 退役全部实体 → 退总线）；
+  `core/src/main.ts` 把 SIGTERM/SIGINT 接上（停机顺序：shutdown → 断 gate 链路 → 关存储连接）。
+- **还差**：`GateDrain`（gate 摘节点）还没由逻辑层在停机时主动发；多 gate 下会话 re-point。
 
 ### 7.8 拓扑与运维（可以晚，但少一块都不完整）
 
@@ -366,5 +380,6 @@ meter：定稿 PostgreSQL + "存储访问下沉为 hub 内的一个模块，不�
 ### 一句话
 
 骨架（路由 · 调度 · 顶号 · 会话目录 · 节点总线 · 存储模块）已经对齐，部分反超；剩下的是**闭环**：
-把存储接进生命周期、把重连补上、给逻辑层一条时间轴（定时器）、给消息一条送达保证（可靠投递），
+~~把存储接进生命周期、把重连补上~~ ✅（2026-11-27）；剩下的是给逻辑层一条时间轴（定时器）、
+观测与运维面、迁移触发器——可靠投递已定非目标，不再等它；
 然后才是迁移与运维。

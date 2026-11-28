@@ -109,6 +109,22 @@ func (d *Dir) Release(ctx context.Context, userID, gate, conn string) (bool, err
 	return n == 1, err
 }
 
+// Get 读当前归属（不占位、不改 seq）；无记录返回 (nil, nil)。重连路由用它。
+func (d *Dir) Get(ctx context.Context, userID string) (*Entry, error) {
+	raw, err := d.rdb.Get(ctx, key(userID)).Result()
+	if err == redis.Nil {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var e Entry
+	if err := json.Unmarshal([]byte(raw), &e); err != nil {
+		return nil, fmt.Errorf("目录记录解不开: %w", err)
+	}
+	return &e, nil
+}
+
 // 返回 {"prev": <旧 JSON 或 "">, "seq": <新序号>}。
 const claimScript = `
 local key = KEYS[1]

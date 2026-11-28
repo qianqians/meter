@@ -25,6 +25,7 @@ import {
 import { Actor, ActorClosedError } from './actor';
 import { EnvelopeSchema, MsgType } from './gen/envelope_pb';
 import { ErrorCodeSchema } from './gen/common_pb';
+import type { Document, DocumentStore } from './storage/types';
 import {
   GateForwardHubCallClientSchema,
   HubCreateRemoteEntitySchema,
@@ -37,10 +38,14 @@ export const ERR = {
   OK: 0,
   UNKNOWN: 1,
   TIMEOUT: 2,
+  /** 未登录 / 会话已失效（重连超窗时用它）。 */
+  NOT_AUTHED: 3,
   /** 同账号重复登录：gate 用它踢旧连接，逻辑层用它把这条断开认成“被顶号”。 */
   DUPLICATE_LOGIN: 4,
   NOT_FOUND: 7,
   BAD_FRAME: 10,
+  /** 停机/过载拒绝：停机中拒新登录用它（对应 common.proto 的 TARGET_BUSY）。 */
+  TARGET_BUSY: 11,
 } as const;
 
 /** 实体回调收到的上下文：谁在调（哪台 gate 的哪条连接）。 */
@@ -150,6 +155,39 @@ export class Entity {
   private readonly pending = new Map<number, Pending>();
   private nextCallbackId = 1;
   readonly stats: EntityStats = { unknownMethod: 0, timeout: 0, closed: 0, rebinds: 0 };
+
+  // ---------------- 持久化挂载（见 core/SPEC.md「存储」） ----------------
+  // entity 持有 document：登录时业务 load 后挂上，框架在退役/停机时负责 save。
+  // server.ts 只通过 persistDocument() 触碰它，不认识 store 的驱动。
+  private doc?: { store: DocumentStore<unknown>; doc: Document<unknown> };
+
+  /**
+   * 挂一份持久化文档（登录 load 之后调）。挂上后：
+   * · `touchDocument()` 标脏 → 周期写盘（`startAutoFlush`）会带走它；
+   * · 实体退役（掉线超窗 / 被顶 / 停机）时框架自动 `save()`。
+   */
+  attachDocument<T>(store: DocumentStore<T>, doc: Document<T>): void {
+    this.doc = { store: store as DocumentStore<unknown>, doc: doc as Document<unknown> };
+  }
+
+  /** 挂的文档（没挂返回 undefined；类型由挂载方窄化）。 */
+  get document(): Document<unknown> | undefined {
+    return this.doc?.doc;
+  }
+
+  /** 业务改完 `document.value` 之后调：标脏 + 登记周期写盘。 */
+  touchDocument(): void {
+    if (!this.doc) return;
+    this.doc.doc.dirty = true;
+    this.doc.store.track(this.doc.doc);
+  }
+
+  /** 立即全量落盘（先 PG 后 Redis，版本 CAS）。幂等：不脏就什么都不做。 */
+  async persistDocument(): Promise<void> {
+    if (!this.doc || !this.doc.doc.dirty) return;
+    const saved = await this.doc.store.save(this.doc.doc);
+    this.doc.doc = saved;
+  }
 
   constructor(
     id: string,

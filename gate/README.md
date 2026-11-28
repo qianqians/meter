@@ -64,8 +64,8 @@ gate -dump-config > config.json
 |---|---|---|
 | `node` | `id` / `hostname` | `id` 留空则推导成 `gate-<ip>-<对内端口>` |
 | `listen` | `logic_host` / `logic_port` | **对内 TCP**：逻辑节点连入 |
-| | `client_host` / `client_port` / `ws_path` | **对外 WebSocket** |
-| | `tls_cert_file` / `tls_key_file` | 两者必须同时给或同时留空；空 = 明文 WS |
+| | `client_host` / `client_port` / `ws_path` | **对外 WSS**（只监听 TLS） |
+| | `tls_cert_file` / `tls_key_file` | **必填**（WSS）。生产用云厂商 SSL 证书服务的 PEM；本地用 `gencert` 自签 |
 | | `max_frame_bytes` / `read_timeout_s` | 单帧上限（≤16 MB，帧头 u24）与读超时 |
 | `advertise` | `ip` | 注册到 consul 的地址；留空则探测（见下） |
 | `consul` | `enabled` / `url` | 关闭时下面几项忽略 |
@@ -232,7 +232,6 @@ internal TCP 端口然后连上来（见"两个端口为什么这样分工"）�
 1. ~~按 `entity → node` 选逻辑节点~~ ✅ 已按会话 NodeID 选
 2. ~~跨 gate 顶号~~ ✅ 已做：会话目录（Redis）+ `hub.claimUser` 占位 + 逻辑节点之间的 NATS 总线
    通知旧节点退役。**状态不跟着搬**（存储模块还没写），跨节点是"退役 + 重建"
-2. 压缩（帧头 `flags` 的 zstd 位留好了，两端都没接）
-3. 限流与背压、写缓冲上限
-4. TLS（WSS 需要证书；现在只有明文 WS）
-5. 压测（S4：10 万连接，现在每连接一个 goroutine + 32 KB 读缓冲）
+1. 压缩（帧头 `flags` 的 zstd 位留好了，两端都没接）
+2. 限流与背压、写缓冲上限
+3. 压测（S4：10 万连接，现在每连接一个 goroutine + 32 KB 读缓冲）

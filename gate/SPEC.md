@@ -12,9 +12,10 @@ tags: [go, access-layer]
 
 ## 职责
 
-两个端口，两种角色：**对外 WebSocket** 接客户端，**对内 TCP** 接逻辑节点（逻辑层主动连进来）。职责止于
-切帧、**连接握手与登录回包**、会话表（`conn ⇄ entity`）、路由、心跳、**跨 gate 会话目录**、踢人、consul
-注册与状态上报、NATS 旁路下行。它是这套引擎里唯一一个"必须一直活着"的进程。
+两个端口，两种角色：**对外 WSS**（只监听 TLS，证书必配——生产来自云厂商 SSL 证书服务，
+本地用 `gencert` 自签）接客户端，**对内明文 TCP** 接逻辑节点（逻辑层主动连进来）。职责止于
+切帧、**连接握手与登录/重连回包**、会话表（`conn ⇄ entity`）、路由、心跳、**跨 gate 会话目录**、
+踢人、consul 注册与状态上报、NATS 旁路下行。它是这套引擎里唯一一个"必须一直活着"的进程。
 
 ## 边界
 
@@ -49,15 +50,19 @@ tags: [go, access-layer]
 
 ## 已知限制（已确认）
 
-- **对外只有明文 WS，WSS 未接。** 定稿是客户端走 WSS 接入，配置里 `tls_cert_file` / `tls_key_file` 也
-  已经校验（必须成对、必须读得到），但 `clientgate` 里**没有 TLS 监听器**。对内 TCP 是内网明文，符合设计。
 - **无限流、无背压、无写缓冲上限。** 慢客户端目前只能拖住自己的 goroutine。
 - **压缩未启用**：帧头 `flags` 的 zstd 位两端都没接（TS 侧同样没接）。
 - **10 万连接（S4）未压测**：每连接一个 goroutine + 32 KB 读缓冲的组合没有任何实测。
 - **`listen.max_frame_bytes` 仍未接入帧解码器**：`NotifyConnID` 下发的是 `frame.MaxPayload`（真正被强制的
   1 MB），不是配置里那个名字相同、实际没人读的旋钮。
-- **`resume_token` 当前为空**：重连本身还没接，签一个没人校验的票据是假承诺；P1 与重连一起做（HMAC，
-  gate 侧无状态校验）。
+- **`resume_token` 由 gate 签发并验签**（2026-11-27 落地）：`base64url(payload).HMAC-SHA256(secret)`，
+  payload = `user|entity|exp`；密钥在 `client.resume_secret`（**多 gate 必须同密钥**，空 = 不签发、
+  重连整体关闭），有效期 `client.resume_ttl_s`（默认 120s，应 ≥ 2× 逻辑层宽限）。验签**无状态**——
+  旧会话可能已不在内存。重连路由：近期会话表（`conn → {node}`，TTL = token 有效期）→ 目录 `Get`；
+  任何一步失败**本地回 status≠0**（3 未认证 / 7 无归属），不让客户端等超时。成功与否最终由逻辑层
+  裁决（`hub.createPlayerEntity` → 回 `ReconnectResult{full_resync=true}`；`hub.kickOffClient` → 失败）。
+- **断开不 Release 目录**：记录留到 TTL 过期——① 宽限期内跨 gate 重连要靠它找旧节点；② 期间新
+  登录能正确读到旧主人发接管通知。`RefreshSessions` 只续期会话表里的在线连接，记录不会永生。
 - **登录没有 gate 侧超时**：逻辑层一直不回（例如节点挂了）时，客户端只能等自己的超时。
 - **同一连接上的第二次登录会覆盖第一次的配对号**：`loginPending` 是每连接单槽；正常客户端不会这样做。
 - **跨 gate 顶号的 split-brain 窗口未解决**：旧 session 节点不可达时（NATS 断了），新节点已经占位、

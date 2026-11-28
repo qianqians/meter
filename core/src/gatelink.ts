@@ -42,6 +42,8 @@ export interface GateLinkOptions {
 export interface GateHandshake {
   name: string;
   transport: Transport;
+  /** 关掉底层连接（优雅停机用：断链路 → gate 会给客户端发断开）。 */
+  close(): void;
 }
 
 /**
@@ -134,7 +136,7 @@ export function connectGate(opts: GateLinkOptions): Promise<GateHandshake> {
             }
             settled = true;
             clearTimeout(timer);
-            resolve({ name: hello.gateName, transport });
+            resolve({ name: hello.gateName, transport, close: () => socket.destroy() });
             return;
           }
         } catch {

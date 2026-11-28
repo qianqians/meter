@@ -42,14 +42,24 @@ func (h *Hub) OnLogic(nodeID string, env *pb.Envelope) {
 				EntityId: m.GetEntityId(), EntityType: m.GetEntityType(), Content: m.GetContent(),
 			}},
 		})
-		// 登录成功：把那条 REQUEST 回掉。顺序是「先给实体、再给结果」——
-		// 客户端收到 LoginResult 时本地已经有 entity_id 对应的视图了。
-		// resume_token 留空：它归根到底要由 gate 无状态校验（旧会话已不在内存里），P1 才签。
+		// 登录/重连成功：把那条 REQUEST 回掉。顺序是「先给实体、再给结果」——
+		// 客户端收到结果时本地已经有 entity_id 对应的视图了。
 		if req, ok := h.takeLogin(m.GetConnId()); ok {
-			h.answerLogin(m.GetConnId(), req, 0, &pb.LoginResult{
-				UserId:   m.GetUserId(),
-				EntityId: m.GetEntityId(),
-			})
+			down := &pb.ClientDownlink{Body: &pb.ClientDownlink_Login{Login: &pb.LoginResult{
+				UserId: m.GetUserId(), EntityId: m.GetEntityId(),
+			}}}
+			if req.method == "client.reconnect" {
+				// 重连：实体重发即全量重同步（客户端丢本地缓存重拉）。
+				down = &pb.ClientDownlink{Body: &pb.ClientDownlink_Reconnect{Reconnect: &pb.ReconnectResult{
+					ConnId: m.GetConnId(), FullResync: true,
+				}}}
+			} else if h.opts.ResumeSecret != "" {
+				// 登录：签发重连凭证（验签无状态，见 resume.go）。密钥未配置则留空——
+				// 客户端拿不到 token 就不会尝试重连，不会拿到假承诺。
+				down.GetLogin().ResumeToken = []byte(SignResumeToken(
+					h.opts.ResumeSecret, m.GetUserId(), m.GetEntityId(), h.resumeTTL()))
+			}
+			h.answerPending(m.GetConnId(), req, 0, down)
 		}
 
 	case "hub.createRemoteEntity":
@@ -100,10 +110,10 @@ func (h *Hub) OnLogic(nodeID string, env *pb.Envelope) {
 		if code == 0 {
 			code = 1 // UNKNOWN
 		}
-		// 如果这条连接上有一条还在等裁决的登录：先把它回成失败（status ≠ 0、body 为空），
-		// 再发 KickOff 并断开。否则客户端要等到自己的超时才明白登录没成功。
+		// 如果这条连接上有一条还在等裁决的登录/重连：先把它回成失败（status ≠ 0、body 为空），
+		// 再发 KickOff 并断开。否则客户端要等到自己的超时才明白没成功。
 		if req, ok := h.takeLogin(m.GetConnId()); ok {
-			h.answerLogin(m.GetConnId(), req, uint32(code), nil)
+			h.answerPending(m.GetConnId(), req, uint32(code), nil)
 		}
 		h.kick(m.GetConnId(), code, m.GetError().GetDetail())
 

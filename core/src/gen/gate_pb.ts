@@ -12,7 +12,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file gate.proto.
  */
 export const file_gate: GenFile = /*@__PURE__*/
-  fileDesc("CgpnYXRlLnByb3RvEgJmdyJPCgVMb2dpbhINCgV0b2tlbhgBIAEoCRIRCglzZXJ2ZXJfaWQYAiABKAkSEgoKY2xpZW50X3ZlchgDIAEoCRIQCghwbGF0Zm9ybRgEIAEoCSJJCglSZWNvbm5lY3QSDwoHY29ubl9pZBgBIAEoCRIUCgxyZXN1bWVfdG9rZW4YAiABKAwSFQoNbGFzdF9yZWN2X3NlcRgDIAEoBCIYCgZMb2dvdXQSDgoGcmVhc29uGAEgASgJIiMKCUhlYXJ0QmVhdBIWCg5jbGllbnRfdGltZV9tcxgBIAEoBCItCgtBY2tSZWxpYWJsZRIRCgllbnRpdHlfaWQYASABKAkSCwoDc2VxGAIgASgEItgBCgxDbGllbnRVcGxpbmsSGgoFbG9naW4YASABKAsyCS5mdy5Mb2dpbkgAEiIKCXJlY29ubmVjdBgCIAEoCzINLmZ3LlJlY29ubmVjdEgAEhwKBmxvZ291dBgDIAEoCzIKLmZ3LkxvZ291dEgAEiIKCWhlYXJ0YmVhdBgEIAEoCzINLmZ3LkhlYXJ0QmVhdEgAEh4KA2FjaxgFIAEoCzIPLmZ3LkFja1JlbGlhYmxlSAASHgoEY2FsbBgGIAEoCzIOLmZ3LkNhbGxFbnRpdHlIAEIGCgRib2R5QhRaEm1ldGVyL3NjaGVtYS9wYjtwYmIGcHJvdG8z", [file_common]);
+  fileDesc("CgpnYXRlLnByb3RvEgJmdyJPCgVMb2dpbhINCgV0b2tlbhgBIAEoCRIRCglzZXJ2ZXJfaWQYAiABKAkSEgoKY2xpZW50X3ZlchgDIAEoCRIQCghwbGF0Zm9ybRgEIAEoCSJJCglSZWNvbm5lY3QSDwoHY29ubl9pZBgBIAEoCRIUCgxyZXN1bWVfdG9rZW4YAiABKAwSFQoNbGFzdF9yZWN2X3NlcRgDIAEoBCIYCgZMb2dvdXQSDgoGcmVhc29uGAEgASgJIiMKCUhlYXJ0QmVhdBIWCg5jbGllbnRfdGltZV9tcxgBIAEoBCK4AQoMQ2xpZW50VXBsaW5rEhoKBWxvZ2luGAEgASgLMgkuZncuTG9naW5IABIiCglyZWNvbm5lY3QYAiABKAsyDS5mdy5SZWNvbm5lY3RIABIcCgZsb2dvdXQYAyABKAsyCi5mdy5Mb2dvdXRIABIiCgloZWFydGJlYXQYBCABKAsyDS5mdy5IZWFydEJlYXRIABIeCgRjYWxsGAYgASgLMg4uZncuQ2FsbEVudGl0eUgAQgYKBGJvZHlCFFoSbWV0ZXIvc2NoZW1hL3BiO3BiYgZwcm90bzM", [file_common]);
 
 /**
  * @generated from message fw.Login
@@ -108,28 +108,6 @@ export const HeartBeatSchema: GenMessage<HeartBeat> = /*@__PURE__*/
   messageDesc(file_gate, 3);
 
 /**
- * @generated from message fw.AckReliable
- */
-export type AckReliable = Message<"fw.AckReliable"> & {
-  /**
-   * @generated from field: string entity_id = 1;
-   */
-  entityId: string;
-
-  /**
-   * @generated from field: uint64 seq = 2;
-   */
-  seq: bigint;
-};
-
-/**
- * Describes the message fw.AckReliable.
- * Use `create(AckReliableSchema)` to create a new message.
- */
-export const AckReliableSchema: GenMessage<AckReliable> = /*@__PURE__*/
-  messageDesc(file_gate, 4);
-
-/**
  * @generated from message fw.ClientUplink
  */
 export type ClientUplink = Message<"fw.ClientUplink"> & {
@@ -162,12 +140,6 @@ export type ClientUplink = Message<"fw.ClientUplink"> & {
     case: "heartbeat";
   } | {
     /**
-     * @generated from field: fw.AckReliable ack = 5;
-     */
-    value: AckReliable;
-    case: "ack";
-  } | {
-    /**
      * @generated from field: fw.CallEntity call = 6;
      */
     value: CallEntity;
@@ -180,5 +152,5 @@ export type ClientUplink = Message<"fw.ClientUplink"> & {
  * Use `create(ClientUplinkSchema)` to create a new message.
  */
 export const ClientUplinkSchema: GenMessage<ClientUplink> = /*@__PURE__*/
-  messageDesc(file_gate, 5);
+  messageDesc(file_gate, 4);
 

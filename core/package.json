@@ -7,6 +7,8 @@
   "scripts": {
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
+    "build:main": "node scripts/main.build.mjs",
+    "main": "node scripts/.main.bundle.mjs",
     "e2e": "node scripts/e2e.build.mjs && node scripts/.e2e.bundle.mjs"
   },
   "dependencies": {

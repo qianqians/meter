@@ -21,6 +21,7 @@ import (
 type Config struct {
 	Node   Node   `json:"node"`
 	Listen Listen `json:"listen"`
+	Client Client `json:"client"`
 	Consul Consul `json:"consul"`
 	Redis  Redis  `json:"redis"`
 	NATS   NATS   `json:"nats"`
@@ -40,11 +41,23 @@ type Listen struct {
 	ClientPort int    `json:"client_port"`
 	WSPath     string `json:"ws_path"`
 
-	TLSCertFile string `json:"tls_cert_file"`
-	TLSKeyFile  string `json:"tls_key_file"`
+	// 对外端口**只监听 WSS**（2026-11-27 定）：证书必填。
+	// 生产环境用云厂商 SSL 证书服务下发的 PEM；本地开发用 `gencert` 命令生成自签对。
+	TLSCertFile string `json:"tls_cert_file"` // PEM 证书链（云厂商下发）
+	TLSKeyFile  string `json:"tls_key_file"`  // PEM 私钥
 
 	MaxFrameBytes int `json:"max_frame_bytes"`
 	ReadTimeoutS  int `json:"read_timeout_s"`
+}
+
+// Client 是面向客户端连接的策略项。
+type Client struct {
+	// ResumeSecret 是断线重连凭证（resume_token）的 HMAC 密钥。
+	// 空 = 不签发 token，重连功能整体关闭（客户端退化为重新登录）。
+	// **多 gate 部署必须配同一个**：token 可能在另一台 gate 上被验。
+	ResumeSecret string `json:"resume_secret"`
+	// ResumeTTLS 是 token 有效期（秒）；0 = 120。应 ≥ 2× 逻辑层的会话宽限期。
+	ResumeTTLS int `json:"resume_ttl_s"`
 }
 
 type Consul struct {
@@ -90,6 +103,10 @@ func Default() Config {
 			WSPath:        "/ws",
 			MaxFrameBytes: 1 << 20,
 			ReadTimeoutS:  90,
+		},
+		Client: Client{
+			ResumeSecret: "dev-resume-secret", // 生产必换；多 gate 必须同密钥
+			ResumeTTLS:   0,                   // 0 = 默认 120s
 		},
 		Consul: Consul{
 			Enabled:         false, // 本地开发默认不注册
@@ -231,11 +248,13 @@ func (c Config) Validate() error {
 	if c.Listen.LogicPort < 0 || c.Listen.LogicPort > 65535 || c.Listen.ClientPort < 0 || c.Listen.ClientPort > 65535 {
 		return fmt.Errorf("端口越界: logic=%d client=%d", c.Listen.LogicPort, c.Listen.ClientPort)
 	}
-	if (c.Listen.TLSCertFile == "") != (c.Listen.TLSKeyFile == "") {
-		return fmt.Errorf("tls_cert_file 与 tls_key_file 必须同时给或同时留空")
+	if c.Listen.TLSCertFile == "" || c.Listen.TLSKeyFile == "" {
+		return fmt.Errorf("对外端口只监听 WSS：tls_cert_file / tls_key_file 必填（本地开发跑 `gencert` 生成自签对）")
 	}
-	if _, err := os.Stat(c.Listen.TLSCertFile); err != nil && c.Listen.TLSCertFile != "" {
-		return fmt.Errorf("证书文件读不到: %s", c.Listen.TLSCertFile)
+	for _, f := range []string{c.Listen.TLSCertFile, c.Listen.TLSKeyFile} {
+		if _, err := os.Stat(f); err != nil {
+			return fmt.Errorf("证书文件读不到: %s", f)
+		}
 	}
 	if c.Consul.Enabled {
 		if c.Consul.URL == "" {
@@ -282,6 +301,14 @@ func (c Config) SessionTTL() time.Duration {
 
 func (c Config) ReadTimeout() time.Duration {
 	return time.Duration(c.Listen.ReadTimeoutS) * time.Second
+}
+
+// ResumeTTL 是 resume_token 的有效期（0 = 默认 120s）。
+func (c Config) ResumeTTL() time.Duration {
+	if c.Client.ResumeTTLS > 0 {
+		return time.Duration(c.Client.ResumeTTLS) * time.Second
+	}
+	return 120 * time.Second
 }
 
 func sameHost(a, b string) bool { return a == b || (isAny(a) && isAny(b)) }

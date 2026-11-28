@@ -17,10 +17,26 @@ func write(t *testing.T, body string) string {
 	return p
 }
 
-func TestDefaultIsUsable(t *testing.T) {
+// fakeTLS 造一对可读的占位文件（Validate 只检查证书路径存在与成对；真的加密能力在监听层）。
+// 路径统一 ToSlash：拼进 JSON 字符串时 Windows 反斜杠会是非法转义。
+func fakeTLS(t *testing.T) (cert, key string) {
+	t.Helper()
+	dir := t.TempDir()
+	cert, key = filepath.ToSlash(filepath.Join(dir, "cert.pem")), filepath.ToSlash(filepath.Join(dir, "key.pem"))
+	os.WriteFile(cert, nil, 0o644)
+	os.WriteFile(key, nil, 0o600)
+	return
+}
+
+func TestDefaultNeedsTLS(t *testing.T) {
+	// 对外端口只监听 WSS：默认值没有证书，直接校验必须报错（gate 不带 -config 起不来）
+	if err := Default().Validate(); err == nil {
+		t.Fatal("默认配置没有证书，应报 WSS 必填错误")
+	}
 	c := Default()
+	c.Listen.TLSCertFile, c.Listen.TLSKeyFile = fakeTLS(t)
 	if err := c.Validate(); err != nil {
-		t.Fatalf("默认配置应通过校验: %v", err)
+		t.Fatalf("补上证书后应通过校验: %v", err)
 	}
 	if c.Listen.LogicPort == c.Listen.ClientPort {
 		t.Fatal("默认对内/对外端口不应相同")
@@ -32,8 +48,8 @@ func TestDefaultIsUsable(t *testing.T) {
 
 func TestLoadEmptyPathGivesDefaults(t *testing.T) {
 	c, err := Load("")
-	if err != nil {
-		t.Fatal(err)
+	if err == nil || !strings.Contains(err.Error(), "WSS") {
+		t.Fatalf("空路径给默认值，但没有证书应报 WSS 必填错误: %v", err)
 	}
 	if c.Listen.ClientPort != 9001 || c.Listen.LogicPort != 9002 {
 		t.Fatalf("默认端口不对: %+v", c.Listen)
@@ -41,8 +57,9 @@ func TestLoadEmptyPathGivesDefaults(t *testing.T) {
 }
 
 func TestLoadOverlaysAndKeepsDefaults(t *testing.T) {
+	cert, key := fakeTLS(t)
 	p := write(t, `{
-		"listen": { "client_port": 8080, "logic_port": 8081, "tls_cert_file": "" },
+		"listen": { "client_port": 8080, "logic_port": 8081, "tls_cert_file": "`+cert+`", "tls_key_file": "`+key+`" },
 		"consul": { "enabled": false, "url": "http://10.0.0.5:8500" },
 		"log": { "dir": "/var/log/gate" }
 	}`)
@@ -66,12 +83,15 @@ func TestLoadOverlaysAndKeepsDefaults(t *testing.T) {
 }
 
 func TestCommentKeysAreStripped(t *testing.T) {
+	cert, key := fakeTLS(t)
 	p := write(t, `{
 		"//": "这是整段注释",
 		"listen": {
 			"//client": "对外端口",
 			"client_port": 7001,
-			"logic_port": 7002
+			"logic_port": 7002,
+			"tls_cert_file": "`+cert+`",
+			"tls_key_file": "`+key+`"
 		}
 	}`)
 	c, err := Load(p)
@@ -84,20 +104,29 @@ func TestCommentKeysAreStripped(t *testing.T) {
 }
 
 func TestRejectsSamePort(t *testing.T) {
+	cert, key := fakeTLS(t)
 	p := write(t, `{"listen": {"client_host": "0.0.0.0", "client_port": 9000,
-	                          "logic_host": "127.0.0.1", "logic_port": 9000}}`)
+	                          "logic_host": "127.0.0.1", "logic_port": 9000,
+	                          "tls_cert_file": "`+cert+`", "tls_key_file": "`+key+`"}}`)
 	// 不同 host 同端口是合法的
 	if _, err := Load(p); err != nil {
 		t.Fatalf("不同地址同端口应允许: %v", err)
 	}
 	p2 := write(t, `{"listen": {"client_host": "0.0.0.0", "client_port": 9000,
-	                          "logic_host": "0.0.0.0", "logic_port": 9000}}`)
+	                           "logic_host": "0.0.0.0", "logic_port": 9000,
+	                           "tls_cert_file": "`+cert+`", "tls_key_file": "`+key+`"}}`)
 	if _, err := Load(p2); err == nil {
 		t.Fatal("同地址同端口应被拒绝")
 	}
 }
 
-func TestRejectsHalfTLS(t *testing.T) {
+func TestRejectsMissingOrHalfTLS(t *testing.T) {
+	// 完全没给：WSS 必填
+	p0 := write(t, `{"listen": {}}`)
+	if _, err := Load(p0); err == nil || !strings.Contains(err.Error(), "WSS") {
+		t.Fatalf("没配证书应报 WSS 必填错误，实际: %v", err)
+	}
+	// 只给一半：仍然拒绝
 	p := write(t, `{"listen": {"tls_cert_file": "/tmp/a.pem"}}`)
 	if _, err := Load(p); err == nil {
 		t.Fatal("只给证书不给私钥应被拒绝")
@@ -105,7 +134,9 @@ func TestRejectsHalfTLS(t *testing.T) {
 }
 
 func TestRejectsReportIntervalNotLessThanTTL(t *testing.T) {
-	p := write(t, `{"consul": {"enabled": true, "url": "http://x", "ttl_s": 10, "report_interval_s": 10}}`)
+	cert, key := fakeTLS(t)
+	p := write(t, `{"listen": {"tls_cert_file": "`+cert+`", "tls_key_file": "`+key+`"},
+	           "consul": {"enabled": true, "url": "http://x", "ttl_s": 10, "report_interval_s": 10}}`)
 	_, err := Load(p)
 	if err == nil || !strings.Contains(err.Error(), "必须小于") {
 		t.Fatalf("应拒绝 report_interval >= ttl，实际: %v", err)
@@ -113,7 +144,8 @@ func TestRejectsReportIntervalNotLessThanTTL(t *testing.T) {
 }
 
 func TestZeroPortFallsBackToDefault(t *testing.T) {
-	p := write(t, `{"listen": {"client_port": 0, "logic_port": 0}}`)
+	cert, key := fakeTLS(t)
+	p := write(t, `{"listen": {"client_port": 0, "logic_port": 0, "tls_cert_file": "`+cert+`", "tls_key_file": "`+key+`"}}`)
 	c, err := Load(p)
 	if err != nil {
 		t.Fatal(err)
@@ -149,6 +181,7 @@ func TestDumpRoundTrips(t *testing.T) {
 	c := Default()
 	c.Listen.ClientPort = 7001
 	c.Listen.LogicPort = 7002
+	c.Listen.TLSCertFile, c.Listen.TLSKeyFile = fakeTLS(t)
 	c.Consul.Enabled = true
 	c.Consul.TTLS = 60
 	c.Consul.ReportIntervalS = 15

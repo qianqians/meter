@@ -10,6 +10,7 @@ import { GateForwardHubCallClientSchema, HubCreateRemoteEntitySchema } from './g
 import { ErrorCodeSchema } from './gen/common_pb';
 import { RefreshEntitySchema } from './gen/client_pb';
 import { Entity, forwardCallClient, ERR, RpcError, type Downlink } from './entity';
+import type { Document, DocumentStore, StorageStats } from './storage/types';
 
 /** 收集下行 Envelope 字节的假通道。 */
 function collector() {
@@ -25,6 +26,59 @@ function collector() {
 
 const player = (down: Downlink) =>
   new Entity('e-player', 'player', down, { connId: 'c1', userId: 'u1' });
+
+/** 记录 save/track 调用的假 store（不碰任何驱动）。 */
+function fakeStore() {
+  const saved: Array<{ id: string; version: number }> = [];
+  const tracked: string[] = [];
+  const store = {
+    async load() { return undefined; },
+    async save(doc: Document<unknown>) {
+      saved.push({ id: doc.id, version: doc.version });
+      return { ...doc, version: doc.version + 1, dirty: false, savedAt: 1 };
+    },
+    async delete() { /* 未用 */ },
+    track(doc: { id: string }) { tracked.push(doc.id); },
+    async flushDirty() { return { cache: 0, pg: 0 }; },
+    get dirtyCount() { return 0; },
+    stats: { cacheHit: 0, cacheMiss: 0, cacheError: 0, cacheBad: 0, pgLoad: 0, pgSave: 0, conflict: 0, cacheWriteFailed: 0, deletes: 0 } as StorageStats,
+  };
+  return { saved, tracked, store };
+}
+
+describe('持久化挂载：attachDocument / touch / persist', () => {
+  it('touch 标脏并登记周期写盘；persist 全量写并清脏', async () => {
+    const { down } = collector();
+    const e = player(down);
+    const { saved, tracked, store } = fakeStore();
+
+    const doc = { kind: 'player', id: e.id, value: { hp: 100 }, version: 0, dirty: false, savedAt: 0 };
+    e.attachDocument(store, doc);
+    expect(e.document?.value).toEqual({ hp: 100 });
+
+    await e.persistDocument(); // 不脏：不写
+    expect(saved).toEqual([]);
+
+    (e.document?.value as { hp: number }).hp = 80;
+    e.touchDocument();
+    expect(tracked).toEqual([e.id]);
+
+    await e.persistDocument();
+    expect(saved).toEqual([{ id: e.id, version: 0 }]); // 期望版本 0（新建插入）
+    expect(e.document?.dirty).toBe(false);
+    expect((e.document?.value as { hp: number }).hp).toBe(80);
+
+    await e.persistDocument(); // 已干净：幂等
+    expect(saved.length).toBe(1);
+  });
+
+  it('没挂文档时 touch/persist 都是空操作', async () => {
+    const { down } = collector();
+    const e = player(down);
+    e.touchDocument();
+    await e.persistDocument(); // 不应抛
+  });
+});
 
 describe('register：客户端 → 实体', () => {
   it('REQUEST 分派到 handler，回包装配为 forwardHubCallClient{RESPONSE, 原 callbackId}', async () => {

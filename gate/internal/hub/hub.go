@@ -35,6 +35,8 @@ type Directory interface {
 	Claim(ctx context.Context, userID string, e sessiondir.Entry) (*sessiondir.Entry, uint64, error)
 	Refresh(ctx context.Context, userID, gate, conn string) (bool, error)
 	Release(ctx context.Context, userID, gate, conn string) (bool, error)
+	// Get 只读查询：当前归属（无记录返回 nil）。重连路由用——不占位、不改动。
+	Get(ctx context.Context, userID string) (*sessiondir.Entry, error)
 }
 
 // Options 是本 gate 向客户端宣告的参数（与路由无关，所以不进 session 表）。
@@ -45,6 +47,12 @@ type Options struct {
 	// Dir 是跨 gate 会话目录；nil = 未启用（只跑单 gate 时）。
 	// 它只影响**跨 gate** 顶号：同 gate 内的顶号靠会话表就够。
 	Dir Directory
+
+	// ResumeSecret 是 resume_token 的 HMAC 密钥；空 = 登录不签发 token（重连不可用，
+	// 客户端退化为重新登录）。多 gate 部署必须配同一个。
+	ResumeSecret string
+	// ResumeTTL 是 token 有效期；0 = 120s。应 ≥ 2× 逻辑层的会话宽限期。
+	ResumeTTL time.Duration
 }
 
 // Peer 是一个能收 Envelope 的对端（客户端连接或逻辑层连接）。
@@ -80,10 +88,15 @@ type Hub struct {
 	// 发一条带 user/entity 的 ClientDisconnect，否则逻辑层不知道旧实体该退役。
 	evictedSessions map[string]session.Session
 
-	// loginPending：conn_id → 正在等裁决的登录请求。
-	// 登录要等逻辑层回 hub.createPlayerEntity / hub.kickOffClient 才有结果，
+	// loginPending：conn_id → 正在等裁决的登录/重连请求。
+	// 登录/重连要等逻辑层回 hub.createPlayerEntity / hub.kickOffClient 才有结果，
 	// 那两条消息里没有客户端的 callback_id，所以只能在这里记。
 	loginPending map[string]pendingLogin
+
+	// recentSessions：conn_id → 刚断开的会话（带过期）。
+	// 给重连路由用——客户端拿着旧 conn_id + token 回来时，会话表里已经没这条记录了。
+	// 没启用目录（单 gate）时它是唯一的路由依据；过期清理在查找时懒淘汰。
+	recentSessions map[string]recentSession
 
 	// dir 是跨 gate 会话目录（nil = 未启用）。
 	dir Directory
@@ -102,6 +115,7 @@ type Stats struct {
 	ForwardedUp   uint64
 	ForwardedDown uint64
 	Kicks         uint64
+	ReconnectRejected uint64 // 重连被拒（验签/路由失败）
 }
 
 // statsCounters 是 Stats 的原子实现（字段与 Stats 一一对应）。
@@ -113,6 +127,8 @@ type statsCounters struct {
 	forwardedUp   atomic.Uint64
 	forwardedDown atomic.Uint64
 	kicks         atomic.Uint64
+	// 重连请求被拒（验签失败 / 找不到归属节点）
+	reconnectRejected atomic.Uint64
 }
 
 func New(sess *session.Table, now func() uint32, gateName string, mq MQ, opts Options) *Hub {
@@ -127,6 +143,7 @@ func New(sess *session.Table, now func() uint32, gateName string, mq MQ, opts Op
 		logics:          make(map[string]Peer),
 		evictedSessions: make(map[string]session.Session),
 		loginPending:    make(map[string]pendingLogin),
+		recentSessions:  make(map[string]recentSession),
 	}
 }
 
@@ -140,6 +157,7 @@ func (h *Hub) Stats() Stats {
 		ForwardedUp:   h.stats.forwardedUp.Load(),
 		ForwardedDown: h.stats.forwardedDown.Load(),
 		Kicks:         h.stats.kicks.Load(),
+		ReconnectRejected: h.stats.reconnectRejected.Load(),
 	}
 }
 
@@ -210,17 +228,13 @@ func (h *Hub) takeLogin(connID string) (pendingLogin, bool) {
 	return p, ok
 }
 
-// answerLogin 回应客户端的登录请求。
-//
-// 成功（status == 0）带 ClientDownlink{login: LoginResult}；失败只给 status，body 为空——
-// 这是 client.proto 定下的形状："成功时才解析本消息；失败时信封 status ≠ 0、包体为空"。
-func (h *Hub) answerLogin(connID string, req pendingLogin, status uint32, result *pb.LoginResult) {
+// answerPending 回应客户端的登录/重连请求：down 是成功的 ClientDownlink（失败传 nil）。
+// 失败只给 status，body 为空——这是 client.proto 定下的形状：
+// “成功时才解析本消息；失败时信封 status ≠ 0、包体为空”。
+func (h *Hub) answerPending(connID string, req pendingLogin, status uint32, down *pb.ClientDownlink) {
 	var body []byte
-	if status == 0 {
-		if result == nil {
-			result = &pb.LoginResult{}
-		}
-		body = mustMarshal(&pb.ClientDownlink{Body: &pb.ClientDownlink_Login{Login: result}})
+	if status == 0 && down != nil {
+		body = mustMarshal(down)
 	}
 	env := &pb.Envelope{
 		MsgType:    pb.MsgType_MSG_RESPONSE,
@@ -265,17 +279,17 @@ func (h *Hub) RemoveClient(connID string) {
 		userID, entityID, nodeID = s.UserID, s.EntityID, s.NodeID
 		log.Printf("[%s] 断开 user=%s entity=%s（顶号: %v）", connID, userID, entityID, wasEvicted)
 		h.unsubscribeEntity(entityID) // 会话没了：gate_mq 订阅同步退掉
+		// 记入“近期会话”：重连路由要用（会话表里已经没它了）。
+		// 顶号的不记——旧实体马上要退役，重连它没有意义。
+		if !wasEvicted && userID != "" {
+			h.noteRecent(connID, *s)
+		}
 	}
 
-	// 释放目录里的归属。带 gate+conn 比对：这条连接如果已经被新会话顶掉，记录已归别人，
-	// Release 是空操作，不会删掉新会话。
-	if h.dir != nil && userID != "" {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		if _, rerr := h.dir.Release(ctx, userID, h.gateName, connID); rerr != nil {
-			log.Printf("[%s] 会话目录释放失败: %v", connID, rerr)
-		}
-		cancel()
-	}
+	// 注意：这里**不 Release 目录**。断开后目录记录留着（TTL 自然过期），
+	// 有两个用途：① 宽限期内跨 gate 重连要靠它找到旧节点；② 期间新登录能正确读到旧主人、
+	// 发接管通知（而不是默默双写）。RefreshSessions 只续期会话表里的在线连接，
+	// 所以记录不会因离线而永生。
 
 	body, err := protoMarshal(&pb.ClientDisconnect{
 		ConnId:   connID,
@@ -303,6 +317,46 @@ func (h *Hub) noteEvicted(s session.Session) {
 	h.mu.Lock()
 	h.evictedSessions[s.ConnID] = s
 	h.mu.Unlock()
+}
+
+// recentSession 是一条已断开但仍在宽限期内可找回的会话。
+type recentSession struct {
+	s   session.Session
+	exp time.Time
+}
+
+// noteRecent 记一条刚断开的会话（重连路由用）。保留时长对齐 token 有效期：
+// token 验得过才可能来重连，token 过了这条记录也就没用了。
+func (h *Hub) noteRecent(connID string, s session.Session) {
+	h.mu.Lock()
+	h.recentSessions[connID] = recentSession{s: s, exp: time.Now().Add(h.resumeTTL())}
+	// 顺手淘汰过期的，防长跑进程积累。
+	now := time.Now()
+	for k, v := range h.recentSessions {
+		if v.exp.Before(now) {
+			delete(h.recentSessions, k)
+		}
+	}
+	h.mu.Unlock()
+}
+
+// takeRecent 按旧 conn_id 找一条还在保留期内的断开会话。
+func (h *Hub) takeRecent(connID string) (session.Session, bool) {
+	h.mu.RLock()
+	v, ok := h.recentSessions[connID]
+	h.mu.RUnlock()
+	if !ok || v.exp.Before(time.Now()) {
+		return session.Session{}, false
+	}
+	return v.s, true
+}
+
+// resumeTTL 是 token 有效期（0 = 默认 120s）。
+func (h *Hub) resumeTTL() time.Duration {
+	if h.opts.ResumeTTL > 0 {
+		return h.opts.ResumeTTL
+	}
+	return 120 * time.Second
 }
 
 // AddLogic 登记一个逻辑节点（TCP 对内）。
