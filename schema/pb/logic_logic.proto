@@ -82,6 +82,31 @@ message HubSessionHandoffResult {
   uint64 seq = 3;            // ok=true 时：收方重新占位后的序号（发起方用它挡迟到通知）
 }
 
+// ---------------------------------------------------------------------------
+// 客户端 service 请求的节点间转发
+// ---------------------------------------------------------------------------
+//
+// 与 `ClientRequestHub` / `GateForwardClientRequestService` 的区别只在**位置**：
+//   · `GateForwardClientRequestService`（gate → 逻辑）：请求刚从客户端进来；
+//   · 本消息（逻辑 → 逻辑）：请求落在了一个**不是属主**的节点上，原样转给属主处理。
+//
+// 典型触发：客户端带了用户级凭据发 service 请求（登录、匹配、排行……），接入节点先认证拿到
+// `user_id`，再按目录/路由把请求交给持有该用户会话的节点。转发本身**不做业务判定**——
+// `content` 是客户端那条请求的原样字节，框架不解释它。
+//
+// 收方按 `service` + `user_id` 找会话；回包/推送用 `gate` + `conn_id` 定位客户端连接
+// （`conn_id` 只在它所属的 `gate` 内有意义，所以两个字段必须成对出现）。
+//
+// 传输：与顶号/交接同一条节点总线（NATS `hub_{nodeId}_mq`），方法名 `hub.clientRequestService`。
+// ⚠️ 当前**只有消息定义，还没有收发代码**——链路接通前，节点间转发仍走原有的 claim/handoff 路径。
+message ClientRequestService {
+  string service = 1;   // service_name（与 GateForwardClientRequestService.service_name 同义）
+  string gate = 2;      // 客户端连接所在的那台 gate
+  string conn_id = 3;   // 客户端连接（只在 gate 内有意义）
+  string user_id = 4;   // 发起方认证得到的用户；空 = 未认证，收方自行决定是否受理
+  bytes  content = 5;   // 客户端 service 请求的原始字节，框架不解释
+}
+
 message CrossCallNotify {
   string src_hub = 1;              // 发起方 hub 的标识（回发与环路检测用）
   string method = 2;               // 目标方法名（由目标节点自身分发）

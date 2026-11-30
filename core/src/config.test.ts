@@ -105,3 +105,63 @@ describe('dumpConfig', () => {
     expect(back.storage).toEqual(cfg.storage);
   });
 });
+
+describe('workQueue（JetStream / 内存）', () => {
+  it('默认关：内存队列，参数有可用默认值', () => {
+    const cfg = defaultConfig();
+    expect(cfg.workQueue).toMatchObject({
+      enabled: false,
+      stream: 'METER_SVC',
+      subjects: ['svc.>'],
+      ackWaitMs: 30_000,
+      maxDeliver: -1,
+    });
+  });
+
+  it('enabled=true 时：url / stream / subjects / ackWaitMs / maxDeliver 都要合法', () => {
+    const base = () => {
+      const cfg = defaultConfig();
+      cfg.gates.push({ host: 'h', port: 1 });
+      cfg.workQueue.enabled = true;
+      return cfg;
+    };
+
+    let cfg = base();
+    cfg.workQueue.url = '';
+    expect(() => validateConfig(cfg)).toThrow(/url/);
+
+    cfg = base();
+    cfg.workQueue.stream = 'has.dot'; // JetStream stream 名不允许点
+    expect(() => validateConfig(cfg)).toThrow(/stream/);
+
+    cfg = base();
+    cfg.workQueue.subjects = [''];
+    expect(() => validateConfig(cfg)).toThrow(/subjects/);
+
+    cfg = base();
+    cfg.workQueue.ackWaitMs = 0;
+    expect(() => validateConfig(cfg)).toThrow(/ackWaitMs/);
+
+    cfg = base();
+    cfg.workQueue.maxDeliver = 0; // 0 次 = 永远投不出去
+    expect(() => validateConfig(cfg)).toThrow(/maxDeliver/);
+
+    expect(() => validateConfig(base())).not.toThrow();
+  });
+
+  it('dump 带 workQueue 段（含注释键），且能读回', async () => {
+    const cfg = defaultConfig();
+    cfg.gates.push({ host: '127.0.0.1', port: 9002 });
+    cfg.workQueue.enabled = true;
+    cfg.workQueue.stream = 'SVC_TEST';
+    cfg.workQueue.ackWaitMs = 5_000;
+    cfg.workQueue.maxDeliver = 3;
+
+    const out = dumpConfig(cfg);
+    expect(out).toContain('"//ackWaitMs"');
+    expect(out).toContain('"stream": "SVC_TEST"');
+
+    const back = await loadConfig(write(out));
+    expect(back.workQueue).toEqual(cfg.workQueue);
+  });
+});

@@ -85,3 +85,46 @@ func TestLenAndConnIDs(t *testing.T) {
 		t.Fatalf("ConnIDs=%v", ids)
 	}
 }
+
+// 多 service：一条连接上多个实体（各自节点不同），主属主保持第一个，上行按 entity 找节点
+func TestBindMultipleEntitiesPerConn(t *testing.T) {
+	tbl := New()
+	tbl.Bind(Session{ConnID: "c1", UserID: "u1", EntityID: "e-scene", NodeID: "n-scene"})
+	tbl.Bind(Session{ConnID: "c1", UserID: "u1", EntityID: "e-guild", NodeID: "n-guild"})
+
+	if s, ok := tbl.ByConn("c1"); !ok || s.EntityID != "e-scene" {
+		t.Fatalf("主属主应保持第一个绑定的实体: %+v", s)
+	}
+	if s, ok := tbl.ByEntity("e-guild"); !ok || s.NodeID != "n-guild" {
+		t.Fatalf("第二个实体应能按 entity 找到自己的节点: %+v", s)
+	}
+
+	all := tbl.UnbindAll("c1")
+	if len(all) != 2 {
+		t.Fatalf("断开时应拿回这条连接上的全部实体: %+v", all)
+	}
+	if _, ok := tbl.ByConn("c1"); ok {
+		t.Fatal("解绑后不该还有主属主")
+	}
+	if _, ok := tbl.ByEntity("e-guild"); ok {
+		t.Fatal("解绑后不该还有 byEntity")
+	}
+}
+
+// 同一实体被新连接绑走：旧连接的主属主身份一起作废（顶号/重连路径不变）
+func TestBindEvictsWhenEntityMoves(t *testing.T) {
+	tbl := New()
+	tbl.Bind(Session{ConnID: "c1", UserID: "u1", EntityID: "e1", NodeID: "n1"})
+	tbl.Bind(Session{ConnID: "c1", UserID: "u1", EntityID: "e2", NodeID: "n1"}) // 多实体
+
+	ev := tbl.Bind(Session{ConnID: "c2", UserID: "u1", EntityID: "e1", NodeID: "n1"})
+	if ev == nil || ev.ConnID != "c1" {
+		t.Fatalf("同一实体换连接应挤出旧会话: %+v", ev)
+	}
+	if _, ok := tbl.ByConn("c1"); ok {
+		t.Fatal("旧连接的主属主应被摘掉")
+	}
+	if s, ok := tbl.ByEntity("e2"); !ok || s.ConnID != "c1" {
+		t.Fatalf("旧连接上的其它实体不受影响: %+v", s)
+	}
+}

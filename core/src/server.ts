@@ -38,6 +38,10 @@ import { HubSessionHandoffResultSchema, HubSessionHandoffSchema, HubSessionRepla
 import { ErrorCodeSchema } from './gen/common_pb';
 import { Entity, envelopeBytes, forwardCallClient, ERR, RpcError, type CallContext, type DestroyReason } from './entity';
 import { Group, type ViewContent } from './group';
+import type { EnterService } from './enter_service';
+import type { Service, ServiceHost } from './service';
+import type { ServiceState } from './service_state';
+import type { WorkQueue } from './workqueue';
 
 /** 传输层：与 rpc.ts 同形状——搬 envelope 字节，不认识帧（帧由 gatelink 处理）。 */
 export interface Transport {
@@ -93,8 +97,28 @@ export interface LogicServerOptions {
   /**
    * 登录决策（token 校验、选角都在这里；返回 ok 即建实体）。
    * `ctx.gateName` 是这条连接所在的那台 gate（业务很少需要，但写日志/分区时有用）。
+   *
+   * 与 `enterService` **二选一**：给了 EnterService 的节点只做认证 + 扇出，自己不建实体
+   * （实体的 `createPlayerEntity` 由某个 service 节点发过来，gate 据此回 LoginResult）。
    */
-  onLogin: (login: Login, ctx: { connId: string; gateName: string }) => LoginResult;
+  onLogin?: (login: Login, ctx: { connId: string; gateName: string }) => LoginResult;
+
+  /**
+   * 入口服务（EnterService 的子类实例）。给了它，这个节点就是**入口节点**：
+   * `gate.clientLogin` 走 `login()` → `enterService()`，不在本地建实体。
+   * 需要同时给 `workQueue` 与 `serviceState`（基类用它们投 `ClientRequestService` 与记在线表）。
+   */
+  enterService?: EnterService;
+  /** 至少一次投递队列（EnterService 的 `requestService` 用）。 */
+  workQueue?: WorkQueue;
+  /** `svc:{userId}` 多 service 在线表（EnterService 用）。 */
+  serviceState?: ServiceState;
+
+  /**
+   * 本节点承载的 service（每个 service 一条自己的消息队列）。给了 `workQueue` 时，
+   * 每个 service 会在 `svc.{name}` 上消费 `ClientRequestService`。
+   */
+  services?: Service[];
   /** 玩家实体建好、发完 createPlayerEntity 之后调用：业务在这里挂方法表。 */
   onPlayerCreate?: (player: Entity) => void;
   /**
@@ -151,6 +175,22 @@ export interface LogicServerStats {
 
 export function createLogicServer(opts: LogicServerOptions) {
   const { nodeId } = opts;
+  const onLogin = opts.onLogin;
+  if (opts.enterService) {
+    if (!opts.workQueue || !opts.serviceState) {
+      throw new Error('enterService 需要 workQueue 与 serviceState（基类用它们投递与记账）');
+    }
+    opts.enterService.attach({ nodeId, queue: opts.workQueue, state: opts.serviceState });
+  }
+  if (opts.services && opts.services.length > 0) {
+    if (!opts.workQueue) {
+      throw new Error('services 需要 workQueue（每个 service 在自己的队列上消费）');
+    }
+    const host: ServiceHost = { nodeId, entityOf, entityOfUser, createPlayer: attachPlayer, kick };
+    for (const svc of opts.services) {
+      svc.attach({ nodeId, queue: opts.workQueue, host });
+    }
+  }
   const view: ViewContent = opts.view ?? (() => new Uint8Array(0));
 
   const entities = new Map<string, Entity>();
@@ -406,6 +446,53 @@ export function createLogicServer(opts: LogicServerOptions) {
       }))));
   }
 
+  /**
+   * 建/复用玩家实体并通知 gate 绑会话。**登录路径与 `Service.onRequestService` 共用**——
+   * 两条路都要遵守同一套"一个账号一个写者"的规则（见 core/SPEC.md「会话与顶号」）：
+   *
+   *   ① 同 userId + 同 entityId → 复用旧对象（rebind，内存状态不丢）；
+   *   ② 同 userId 换了 entityId → 旧的先以 `replaced` 退役；
+   *   ③ entityId 被别的账号占着 → 旧的先以 `replaced` 退役（id 是地址，不能让两个账号抢）。
+   */
+  function attachPlayer(input: {
+    userId: string;
+    entityId: string;
+    entityType: string;
+    gateName: string;
+    connId: string;
+    content: Uint8Array;
+  }): Entity {
+    const { userId, entityId, entityType, gateName, connId, content } = input;
+
+    const sameId = entities.get(entityId);
+    if (sameId && sameId.userId === userId) {
+      cancelGrace(entityId); // 宽限期内又回来了：实体重新有主
+      sameId.rebind(connId, gateName);
+      stats.rebinds++;
+      announcePlayer(gateName, connId, userId, sameId.id, sameId.type, content);
+      stats.logins++;
+      return sameId;
+    }
+
+    const sameUser = byUser.get(userId);
+    if (sameUser && sameUser.id !== entityId) {
+      destroyEntity(sameUser.id, 'replaced');
+    }
+    if (sameId && sameId.userId !== userId) {
+      destroyEntity(sameId.id, 'replaced');
+    }
+
+    const player = new Entity(entityId, entityType, down, { connId, gateName, userId });
+    entities.set(entityId, player);
+    byUser.set(userId, player);
+    // 先建实体再通知 gate 绑会话：绑完 gate 就开始把该连接的上行路由过来，
+    // 实体必须先就位（方法表在 onPlayerCreate 里挂）。
+    opts.onPlayerCreate?.(player);
+    announcePlayer(gateName, connId, userId, entityId, entityType, content);
+    stats.logins++;
+    return player;
+  }
+
   // ---------------- 组管理 ----------------
 
   function createGroup(id: string): Group {
@@ -492,7 +579,43 @@ export function createLogicServer(opts: LogicServerOptions) {
           kick(fwd.connId, gateName, ERR.TARGET_BUSY, '节点正在停机');
           return;
         }
-        const decision = opts.onLogin(login, { connId: fwd.connId, gateName });
+        // ---- 入口节点：认证 + 扇出，不建实体 ----
+        // 实体的 createPlayerEntity 由某个 service 节点发过来，gate 据此回 LoginResult，
+        // 所以这里**不需要**（也不应该）在本节点建玩家对象。
+        if (opts.enterService) {
+          const ctx = { gateName, connId: fwd.connId, content: fwd.content };
+          let userId: string | null | undefined;
+          try {
+            userId = await opts.enterService.login(ctx);
+          } catch (e) {
+            stats.loginRejected++;
+            kick(fwd.connId, gateName, ERR.NOT_AUTHED, e instanceof Error ? e.message : String(e));
+            return;
+          }
+          if (!userId) {
+            stats.loginRejected++;
+            kick(fwd.connId, gateName, ERR.NOT_AUTHED, '认证失败');
+            return;
+          }
+          try {
+            await opts.enterService.enterService(userId, ctx);
+          } catch (e) {
+            // 扇出没发出去：不能让客户端"看起来登录成功"——它在任何 service 里都还没有对象。
+            stats.loginRejected++;
+            kick(fwd.connId, gateName, ERR.UNKNOWN, e instanceof Error ? e.message : String(e));
+            return;
+          }
+          stats.logins++;
+          return;
+        }
+
+        if (!onLogin) {
+          // 纯 service 节点（只跑 onRequestService）：登录不该投到这里。
+          stats.loginRejected++;
+          kick(fwd.connId, gateName, ERR.NOT_FOUND, '本节点不是入口服务，登录请投给 EnterService');
+          return;
+        }
+        const decision = onLogin(login, { connId: fwd.connId, gateName });
         if (!decision.ok) {
           stats.loginRejected++;
           kick(fwd.connId, gateName, decision.code, decision.detail);
@@ -544,42 +667,10 @@ export function createLogicServer(opts: LogicServerOptions) {
             }))));
         }
 
-        // ---- 顶号判定（规则见 core/SPEC.md「会话与顶号」）----
-        // ① 同一 userId 且同一 entityId：这是同一个人重新连上来，**复用旧对象**（内存状态不丢），
-        //    只换 connId 并重发 createPlayerEntity。旧连接由 gate 挤掉。
-        const sameId = entities.get(decision.entityId);
-        if (sameId && sameId.userId === decision.userId) {
-          // 复用旧对象（可能是掉线宽限期内的新登录，也可能是别处顶号后回到本节点）。
-          // 宽限期计时器取消：实体重新有主了。
-          cancelGrace(decision.entityId);
-          sameId.rebind(fwd.connId, gateName);
-          stats.rebinds++;
-          announcePlayer(gateName, fwd.connId, decision.userId, sameId.id, sameId.type, decision.content);
-          stats.logins++;
-          return;
-        }
-
-        // ② 同一 userId 但实体 id 变了（换角色 / 业务每次登录都发新 id）：旧对象不能被复用，
-        //    否则它在组里、在途请求里继续当第二个写者。先退役，再建。
-        const sameUser = byUser.get(decision.userId);
-        if (sameUser && sameUser.id !== decision.entityId) {
-          destroyEntity(sameUser.id, 'replaced');
-        }
-        // ③ 目标 entityId 被另一个账号占着：同样先退役（id 是地址，不能让两个账号抢）。
-        if (sameId && sameId.userId !== decision.userId) {
-          destroyEntity(sameId.id, 'replaced');
-        }
-
-        const player = new Entity(decision.entityId, decision.entityType, down, {
-          connId: fwd.connId, gateName, userId: decision.userId,
+        attachPlayer({
+          userId: decision.userId, entityId: decision.entityId, entityType: decision.entityType,
+          gateName, connId: fwd.connId, content: decision.content,
         });
-        entities.set(decision.entityId, player);
-        byUser.set(decision.userId, player);
-        // 先建实体再通知 gate 绑会话：绑完 gate 就开始把该连接的上行路由过来，
-        // 实体必须先就位（方法表在 onPlayerCreate 里挂）。
-        opts.onPlayerCreate?.(player);
-        announcePlayer(gateName, fwd.connId, decision.userId, decision.entityId, decision.entityType, decision.content);
-        stats.logins++;
         return;
       }
 
@@ -854,6 +945,8 @@ export function createLogicServer(opts: LogicServerOptions) {
         destroyEntity(e.id, 'disconnect');
       }
       await Promise.allSettled([...pendingSaves]);
+      // 先停各 service 的队列消费，再退总线：未 ack 的消息留在队列里，下次启动接着投。
+      await Promise.allSettled((opts.services ?? []).map((svc) => svc.stop()));
       disposeBus?.();
     },
   };

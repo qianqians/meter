@@ -138,3 +138,73 @@ func TestRemoveClientKeepsDirectoryAndNotesRecent(t *testing.T) {
 		t.Fatalf("断开后应能按旧 conn 找到近期会话: %+v %v", s, ok)
 	}
 }
+
+// EnterService 路由：配了 client.enter_service 就必须投给那个节点（登录 = 认证 + 扇出的唯一入口）
+func TestLoginRoutedToEnterService(t *testing.T) {
+	h := New(session.New(), func() uint32 { return 1 }, "g1", nil, Options{EnterNode: "n-enter"})
+	enter, other := &fakePeer{}, &fakePeer{}
+	client := &fakePeer{}
+	h.AddClient("c1", client)
+	h.AddLogic("n-enter", enter)
+	h.AddLogic("n-other", other)
+
+	h.OnClient("c1", &pb.Envelope{MsgType: pb.MsgType_MSG_REQUEST, Method: "client.login", CallbackId: 5},
+		&pb.ClientUplink{Body: &pb.ClientUplink_Login{Login: &pb.Login{Token: "tk"}}})
+
+	if enter.count() != 1 {
+		t.Fatalf("登录应投给 EnterService，实际 n-enter 收到 %d 条", enter.count())
+	}
+	if other.count() != 0 {
+		t.Fatalf("不该投给别的节点，实际 %d 条", other.count())
+	}
+	env := enter.last()
+	if env.GetMethod() != "gate.clientLogin" || env.GetCallbackId() != 5 {
+		t.Fatalf("路由方法/配对号不对: %+v", env)
+	}
+	var fwd pb.GateForwardClientRequestService
+	if err := proto.Unmarshal(env.GetBody(), &fwd); err != nil {
+		t.Fatal(err)
+	}
+	if fwd.GetServiceName() != "n-enter" || fwd.GetConnId() != "c1" {
+		t.Fatalf("service_name 应回填 EnterService 节点 id: %+v", &fwd)
+	}
+}
+
+// EnterService 配了但没连上：本地回 TARGET_BUSY 并踢线，不猜别的节点
+func TestLoginRejectedWhenEnterServiceMissing(t *testing.T) {
+	h := New(session.New(), func() uint32 { return 1 }, "g1", nil, Options{EnterNode: "n-enter"})
+	other := &fakePeer{}
+	client := &fakePeer{}
+	h.AddClient("c1", client)
+	h.AddLogic("n-other", other)
+
+	h.OnClient("c1", &pb.Envelope{MsgType: pb.MsgType_MSG_REQUEST, Method: "client.login", CallbackId: 5},
+		&pb.ClientUplink{Body: &pb.ClientUplink_Login{Login: &pb.Login{Token: "tk"}}})
+
+	if other.count() != 0 {
+		t.Fatal("EnterService 不在时不该退回“任选一个节点”")
+	}
+	if h.Stats().EnterMissing != 1 {
+		t.Fatalf("应计数 EnterMissing: %+v", h.Stats())
+	}
+	// 客户端先收到 status=11 的登录回包，再收到 KickOff
+	var gotResp, gotKick bool
+	for _, env := range []*pb.Envelope{client.at(0), client.at(1)} {
+		if env == nil {
+			continue
+		}
+		if env.GetMsgType() == pb.MsgType_MSG_RESPONSE && env.GetStatus() == 11 && env.GetCallbackId() == 5 {
+			gotResp = true
+		}
+		var down pb.ClientDownlink
+		if err := proto.Unmarshal(env.GetBody(), &down); err == nil && down.GetKickOff() != nil {
+			if down.GetKickOff().GetError().GetCode() != 11 {
+				t.Fatalf("KickOff 错误码应为 11: %+v", down.GetKickOff())
+			}
+			gotKick = true
+		}
+	}
+	if !gotResp || !gotKick {
+		t.Fatalf("应回 status=11 并 KickOff（resp=%v kick=%v）", gotResp, gotKick)
+	}
+}

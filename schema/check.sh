@@ -58,8 +58,10 @@ echo "⑤ 结构校验"
 node verify.mjs
 
 echo "⑥ 帧头同步：core 与 client 各有一份 frame.ts，必须是逐字节同源（client 是 core 的拷贝）"
-if ! cmp -s ../core/src/frame.ts ../client/src/frame.ts; then
-  echo "✗ core/src/frame.ts 与 client/src/frame.ts 不一致——把 core 的拷过去："
+# 比**内容**，不比换行符：core.autocrlf=true 的检出会让一份是 CRLF、另一份是 LF，
+# 那只是工作区形态（提交进 git 的是同一份内容），用 cmp 会在这类检出上永远报错。
+if ! diff -q <(tr -d '\r' < ../core/src/frame.ts) <(tr -d '\r' < ../client/src/frame.ts) >/dev/null; then
+  echo "✗ core/src/frame.ts 与 client/src/frame.ts 内容不一致——把 core 的拷过去："
   echo "    cp core/src/frame.ts client/src/frame.ts"
   exit 1
 fi

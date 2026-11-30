@@ -31,8 +31,15 @@ tags: [go, access-layer]
   （gate 不能跑 TS），所以"一致"必须是可执行的断言而不是约定。
 - 未登录连接的业务上行**丢弃 + 计数**；同一实体被新连接绑走时，旧会话由 gate 踢掉，且那条旧连接关闭时
   发出的 `ClientDisconnect` **带 user/entity 与错误码 4**、投给**旧会话所属的节点**——否则旧实体永远不退役。
+- **一条连接可以绑多个实体**（多 service：场景 / 门派 / 帮会 / 排行各一个，id 各不相同）。会话表里
+  `byConn` 只留**主属主**（第一个绑上来的），其余只进 `byEntity`；**上行按 `entity_id` 路由**，
+  只有不带 entity 的消息（logout / ack）退回主属主。断开时对这条连接上**每个实体**各发一条
+  `ClientDisconnect` 给它的节点——少发一条就有一个 service 的对象永远不退役。
 - **握手回包**：逻辑节点首帧 `logic.hello` 之后，gate 回 `logic.hello.ack{GateHello{gate_name, proto_ver}}`。
   多 gate 部署时，逻辑节点靠它知道“每条链路对面是哪台”；实体记住自己那条连接在哪台 gate 上。
+- **EnterService 路由**：`client.enter_service` 配了就必须投给那个节点（它是"认证 + 扇出到各 service"
+  的唯一入口）；那个节点没连上就**本地拒绝**（`TARGET_BUSY` 11 + 踢线），不退回"任选一个节点"——
+  否则扇出语义就没了。空 = 旧行为。
 - **会话目录**（`redis.enabled=true` 时）：`session:{userId} → {node, gate, conn, entity, seq}`。
   占位、续期、释放全部用一条 Lua：占位是“读旧值 + seq+1 + 写新值”，续/释都**带 gate+conn 比对**——
   迟到的旧连接不能给新会话续命、也删不掉它。gate 按 TTL/3 续期；gate 崩了记录自然过期。

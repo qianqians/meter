@@ -71,6 +71,7 @@ gate -dump-config > config.json
 | `consul` | `enabled` / `url` | 关闭时下面几项忽略 |
 | | `ttl_s` / `report_interval_s` | **必须满足 report < ttl**，否则启动就报错；`report_interval_s` 就是"每多少秒上报一次" |
 | | `tags` | 注册时带的 tags |
+| `client` | `enter_service` / `resume_secret` / `resume_ttl_s` | `enter_service` = 登录投给哪个逻辑节点（EnterService 的节点 id）；空 = 任选一个已连入的节点。`resume_*` 是断线重连凭证 |
 | `redis` | `enabled` / `cache_url` / `session_ttl_s` | **跨 gate 会话目录**（`session:{userId}`）。`enabled=false` 时只跑单 gate；跨 gate 顶号必须打开 |
 | | `pool_size` / `dial_timeout_ms` | 连接池与建连超时 |
 | `nats` | `enabled` / `url` | **消息队列层**（旁路）：核心 NATS；server↔server `entity_{id}_logic_mq`，server→gate `entity_{id}_gate_mq`；连不上仅记日志，TCP 主通道不受影响 |

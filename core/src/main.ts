@@ -19,6 +19,8 @@ import { createLogicServer } from './server';
 import type { Entity } from './entity';
 import { attachDemoMethods } from './demo';
 import { createDocumentStore, startAutoFlush, createPgExecutor, createRedisCache } from './storage';
+import { createJetStreamWorkQueue, createMemoryWorkQueue, type WorkQueue } from './workqueue';
+import { connect, type NatsConnection } from 'nats';
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
@@ -37,6 +39,24 @@ async function main(): Promise<void> {
     ? await openStorage(cfg)
     : undefined;
 
+  // ---- 工作队列：EnterService 的 requestService 往这儿投，service 在各自队列上消费 ----
+  // 开 = JetStream（至少一次、跨节点）；关 = 进程内队列（单节点本地，重启丢消息）。
+  let workQueue: WorkQueue;
+  let natsConn: NatsConnection | undefined;
+  if (cfg.workQueue.enabled) {
+    natsConn = await connect({ servers: cfg.workQueue.url });
+    workQueue = await createJetStreamWorkQueue(natsConn, {
+      stream: cfg.workQueue.stream,
+      subjects: cfg.workQueue.subjects,
+      ackWaitMs: cfg.workQueue.ackWaitMs,
+      maxDeliver: cfg.workQueue.maxDeliver,
+    });
+    console.log(`[main] 工作队列：JetStream ${cfg.workQueue.url} stream=${cfg.workQueue.stream} ack_wait=${cfg.workQueue.ackWaitMs}ms max_deliver=${cfg.workQueue.maxDeliver}`);
+  } else {
+    workQueue = createMemoryWorkQueue();
+    console.log('[main] 工作队列：内存（单节点；重启丢消息）');
+  }
+
   // ---- 连 gate（失败即退出：连不上所有 gate 的逻辑节点没有意义，不要装作健康） ----
   const links: Awaited<ReturnType<typeof connectGate>>[] = [];
   for (const g of cfg.gates) {
@@ -49,6 +69,7 @@ async function main(): Promise<void> {
     gates: links,
     nodeId,
     graceMs: cfg.session.graceMs,
+    workQueue,
     onLogin: (login) => {
       if (!login.token) return { ok: false, code: 4, detail: 'no token' };
       return {
@@ -78,6 +99,7 @@ async function main(): Promise<void> {
       await server.shutdown();
       for (const l of links) l.close();
       await storage?.close();
+      await natsConn?.close();
     } catch (err) {
       console.error('[main] 停机未完成（强退）:', err);
     }

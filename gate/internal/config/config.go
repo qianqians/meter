@@ -58,6 +58,11 @@ type Client struct {
 	ResumeSecret string `json:"resume_secret"`
 	// ResumeTTLS 是 token 有效期（秒）；0 = 120。应 ≥ 2× 逻辑层的会话宽限期。
 	ResumeTTLS int `json:"resume_ttl_s"`
+
+	// EnterService 是**逻辑节点 id**：登录请求投给它（它负责认证 + 把玩家扇出到各 service）。
+	// 空 = 保持旧行为（任选一个已连入的逻辑节点）。配了但那个节点没连上时，登录本地拒绝
+	// （TARGET_BUSY）——不猜别的节点，否则 EnterService 的扇出语义就没了。
+	EnterService string `json:"enter_service"`
 }
 
 type Consul struct {
@@ -352,6 +357,14 @@ func (c Config) Dump() ([]byte, error) {
 			"//tls":           "证书与私钥必须同时给或同时留空；留空 = 明文 WS",
 			"//logic":         "对内 TCP：逻辑节点连入",
 			"//client":        "对外 WebSocket：客户端连入",
+		},
+		"client": map[string]any{
+			"enter_service": c.Client.EnterService,
+			"resume_secret": c.Client.ResumeSecret,
+			"resume_ttl_s":  c.Client.ResumeTTLS,
+			"//enter_service": "登录投给哪个逻辑节点（EnterService 的节点 id）；空 = 任选一个已连入的节点",
+			"//resume_secret": "重连凭证的 HMAC 密钥；空 = 关闭重连。**多 gate 必须一致**",
+			"//resume_ttl_s":  "重连凭证有效期（秒）；应 ≥ 2× 逻辑层会话宽限期",
 		},
 		"consul": map[string]any{
 			"enabled":             c.Consul.Enabled,

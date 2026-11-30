@@ -151,9 +151,76 @@ type-only import `storage/types`，不碰驱动。
 `hub.claimUser` → gate 回 `gate.ownerInfo`；跨节点顶号 → `hub_{node}_mq` 上的
 `hub.sessionHandoff`（请求/应答，接管）或 `hub.sessionReplaced`（单向，仅 miss 兜底清理）。
 
+`ClientRequestService`（`logic_logic.proto`）是**节点间转发客户端 service 请求**的消息
+（`service` + `gate` + `conn_id` + `user_id` + `content`）：请求落在不是属主的节点上时，原样交给属主，
+回包/推送用 `gate`+`conn_id` 定位连接。计划的方法名是 `hub.clientRequestService`，
+**当前只有消息定义，还没有收发代码**——不要把它当成已通链路。
+
 **登录/重连/心跳不经过本模块的回包装配**：`client.login` 与 `client.reconnect` 的 REQUEST 由 gate
 记配对号，逻辑层只发 `hub.createPlayerEntity`（gate 据此回 `LoginResult` / `ReconnectResult`）；
 `HeartBeat` 与空帧 ping 由 gate 直接答。逻辑层在 `gate.clientUplink` 里只看到 logout。
+
+## 多 service 扇出（EnterService，进行中）
+
+玩家会同时处于多个 service（场景 / 门派 / 帮会 / 排行榜……）。设计：**gate → EnterService → 各 service**，
+EnterService 认证后按 Redis 里的"这个人在哪些 service 有对象"逐个发 `ClientRequestService{service, gate,
+conn_id, user_id, content}`；**场景先行**（第一个 `createPlayerEntity` 到 gate 就回 `LoginResult`），
+其余异步就绪；投递**至少一次**（处理成功才 ack）。迁移 = 落库 + 退役旧对象 → 发 `ClientRequestService`
+让目标从存储重建。
+
+**入口是基类，不是回调**（`src/enter_service.ts`）：`EnterService` 只做三件事——认证、编排、把
+`ClientRequestService` 投出去。子类实现两个方法：
+
+- `login(ctx) → user_id | null`：认证（token 校验、封号、灰度都在这）；`null`/抛错 = 拒绝，gate 踢线。
+- `enterService(userId, ctx)`：入口编排（对哪些 service 扇出、按什么顺序）。典型写法就是逐个
+  `this.requestService(...)`；"场景先行"就体现在这里（先发 scene，其余不是必须成功）。
+
+基类实现 `requestService(req: ClientRequestService)`：按 `targets` 找到目标的 subject（默认
+`svc.{service}`），以 `msgId = {user}:{service}:{conn}` 投进工作队列（至少一次、幂等），**投出去之后**
+才把 `{service: {node, seq, gate, conn}}` 记进 `svc:{userId}`。目标不在 `targets` 里、或基类没挂到
+逻辑服上，一律**抛错**——这两件事都只可能是配置/装配错误，静默丢消息会更难查。
+
+框架侧：`createLogicServer({ enterService, workQueue, serviceState })` 时这个节点就是**入口节点**，
+`gate.clientLogin` 走 `login → enterService`，**不在本地建实体**（实体的 `createPlayerEntity` 由某个
+service 节点发来，gate 据此回 LoginResult）。`onLogin` 与 `enterService` 二选一，两个都不给启动即报错。
+
+**接收端也是基类**（`src/service.ts`）：`Service` 每个实例**拥有自己的一条队列**
+（`subject = svc.{name}`，`durable = svc.{name}`；同一 service 的多节点共用 durable 才是队列组，
+一条消息只处理一次）。子类只实现 `onRequestService(req)`——建对象 / rebind / 判定不需要，**resolve
+才算处理完**（基类据此 ack；抛错就不 ack，队列重投）。基类负责订阅、解析、停机时停消费。
+
+因此一次登录的完整链路是：
+`gate.clientLogin` → `EnterService.login()`（认证）→ `enterService()`（编排）→
+`requestService(req)`（投进 `svc.{service}`，至少一次 + 幂等键 `user:service:conn` + 记 `svc:{userId}`）→
+该 service 自己的队列 → `Service.onRequestService()`（建/rebind）→ 它发 `hub.createPlayerEntity` →
+gate 回 `LoginResult`（场景先行，其余异步）。
+
+已经落地的基础件（本轮，**不改变现有登录行为**）：
+
+- `src/service.ts`：接收端基类（每 service 一条队列，成功才 ack）。子类只实现
+  `onRequestService(req)`；基类通过 `this.host` 给它三样能力：`entityOfUser` / `entityOf` /
+  `createPlayer`（+ `kick`）。`createPlayer` 与**登录路径共用同一段"顶号三条规则"**
+  （同 user+同 id → rebind；同 user 换 id → 旧的退役；id 被占 → 旧的退役），所以收到重复投递时
+  子类只要无脑调 `createPlayer` 就天然幂等。`subject = svc.{name}`、
+  `durable = svc_{name}`（**durable 不能带点**——JetStream 的消费者名不允许），同 service 多节点用同一个
+  durable 才是一个队列组。
+- **队列参数进配置**（`workQueue.*`）：`enabled` / `url` / `stream` / `subjects` / `ackWaitMs` /
+  `maxDeliver`。关掉 = 进程内内存队列（单节点本地，重启丢消息）；打开 = JetStream（至少一次、跨节点）。
+  `main.ts` 按配置建队列并交给 `createLogicServer`，停机时先停消费再关连接。
+- `src/workqueue.ts`：至少一次投递。`publish(subject, body, {msgId})` / `consume(subject, durable, handler)`，
+  **handler resolve 才 ack**、reject 就不删。内存实现与 JetStream 实现同一契约；后者用 explicit ack +
+  `ack_wait` + `max_deliver`，发布带 `msgID` 走 JetStream 的重复窗口。**接收方必须幂等**。
+- `src/service_state.ts`：`svc:{userId}` = 一整份 JSON（`{service: {node, seq, gate?, conn?, entity?}}`），
+  复用 `CacheClient`（一个键一次 GET/SET），坏数据当"没有记录"。唯一写者是 EnterService。
+- gate：`client.enter_service` 路由（见 gate SPEC）。
+
+**还没接**：EnterService 的登录扇出与 `ClientRequestService` 收发；service 侧的"建对象 / rebind"；
+顶号与迁移的扇出。**重连也只恢复主实体**（gate 的近期会话按主属主记），多 service 时其余对象拿到的是旧
+conn_id——要么重连时一并扇出，要么各 service 按 `userId` 自己认。
+
+**gate 侧已就位**（多实体路由）：一条连接可以绑多个实体（id 各不相同），`byConn` 只留主属主
+（第一个绑上来的 = 场景），其余进 `byEntity`；上行按 `entity_id` 路由、断开时对每个实体各发一条
+`ClientDisconnect`。所以 service 侧可以放心建自己的实体。
 
 ## 还没接
 

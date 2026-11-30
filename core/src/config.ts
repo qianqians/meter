@@ -50,6 +50,23 @@ export interface LogicConfig {
      */
     graceMs: number;
   };
+  /**
+   * 工作队列：EnterService 的 `requestService` 往这儿投，每个 service 在自己那条队列上消费。
+   * 关掉 = 进程内内存队列（单节点本地够用，重启丢消息）。
+   */
+  workQueue: {
+    enabled: boolean;
+    /** NATS 连接串；enabled 时必填。 */
+    url: string;
+    /** JetStream stream 名（不存在会自动建）；只允许字母数字、`-`、`_`。 */
+    stream: string;
+    /** stream 覆盖的 subject；要能盖住各 service 的 `svc.{name}`。 */
+    subjects: string[];
+    /** 等 ack 的毫秒数：handler 跑得比这久就会重投（所以 handler 要幂等且别太慢）。 */
+    ackWaitMs: number;
+    /** 最多投几次；-1 = 不设上限（坏消息会一直重试，只能靠修代码）。 */
+    maxDeliver: number;
+  };
   storage: {
     /** 关掉 = 纯内存节点（存档、停机落盘都不做），本地调试默认。 */
     enabled: boolean;
@@ -81,6 +98,14 @@ export function defaultConfig(): LogicConfig {
     node: { id: '' },
     gates: [],
     session: { graceMs: 30_000 },
+    workQueue: {
+      enabled: false,
+      url: 'nats://127.0.0.1:4222',
+      stream: 'METER_SVC',
+      subjects: ['svc.>'],
+      ackWaitMs: 30_000,
+      maxDeliver: -1,
+    },
     storage: {
       enabled: false,
       pgUrl: 'postgres://127.0.0.1:5432/meter',
@@ -105,6 +130,20 @@ export function validateConfig(cfg: LogicConfig): void {
   }
   if (cfg.session.graceMs < 0) {
     throw new Error('session.graceMs 不能为负');
+  }
+  if (cfg.workQueue.enabled) {
+    if (!cfg.workQueue.url) throw new Error('workQueue.enabled=true 但 url 为空');
+    if (!/^[A-Za-z0-9_-]+$/.test(cfg.workQueue.stream)) {
+      throw new Error(`workQueue.stream 只允许字母数字、- 与 _: ${cfg.workQueue.stream}`);
+    }
+    if (cfg.workQueue.subjects.length === 0) throw new Error('workQueue.subjects 至少要有一条');
+    for (const s of cfg.workQueue.subjects) {
+      if (!s) throw new Error('workQueue.subjects 里有空 subject');
+    }
+    if (cfg.workQueue.ackWaitMs <= 0) throw new Error('workQueue.ackWaitMs 必须大于 0');
+    if (cfg.workQueue.maxDeliver < -1 || cfg.workQueue.maxDeliver === 0) {
+      throw new Error('workQueue.maxDeliver 取 -1（不限）或 >= 1');
+    }
   }
   if (cfg.storage.enabled) {
     if (!cfg.storage.pgUrl) throw new Error('storage.enabled=true 但 pg_url 为空');
@@ -138,6 +177,20 @@ export function dumpConfig(cfg: LogicConfig): string {
     '//gates': '要连入的 gate（逻辑层主动连，至少一台）',
     gates: cfg.gates,
     session: { '//graceMs': '断线宽限期：掉线后实体保留这么久，期间重连无感续玩；0 = 立即退役', graceMs: cfg.session.graceMs },
+    workQueue: {
+      '//enabled': 'false = 进程内内存队列（单节点本地；重启丢消息）',
+      enabled: cfg.workQueue.enabled,
+      '//url': 'NATS 连接串（需要服务端开 JetStream）',
+      url: cfg.workQueue.url,
+      '//stream': 'JetStream stream 名（不存在会自动建）；只允许字母数字、- 与 _',
+      stream: cfg.workQueue.stream,
+      '//subjects': 'stream 覆盖的 subject，要盖住各 service 的 svc.{name}',
+      subjects: cfg.workQueue.subjects,
+      '//ackWaitMs': '等 ack 的毫秒数；handler 超时会重投（必须幂等）',
+      ackWaitMs: cfg.workQueue.ackWaitMs,
+      '//maxDeliver': '-1 = 不限次数；坏消息会一直重试，只能靠修代码',
+      maxDeliver: cfg.workQueue.maxDeliver,
+    },
     storage: {
       '//enabled': 'false = 纯内存节点（不存档）；true 需要 PG + Redis 都在',
       enabled: cfg.storage.enabled,

@@ -53,6 +53,10 @@ type Options struct {
 	ResumeSecret string
 	// ResumeTTL 是 token 有效期；0 = 120s。应 ≥ 2× 逻辑层的会话宽限期。
 	ResumeTTL time.Duration
+
+	// EnterNode 是 EnterService 的逻辑节点 id：登录投给它（空 = 任选一个节点，旧行为）。
+	// 它只影响 `client.login`；重连仍按会话目录找属主。
+	EnterNode string
 }
 
 // Peer 是一个能收 Envelope 的对端（客户端连接或逻辑层连接）。
@@ -108,14 +112,16 @@ type Hub struct {
 
 // Stats 是 hub 的计数器快照（上 metrics 时直接读这个）。真值存在 statsCounters 里，原子加。
 type Stats struct {
-	ClientFrames  uint64
-	LogicFrames   uint64
-	UnknownClient uint64 // 目标 conn 不存在
-	BadEnvelope   uint64
-	ForwardedUp   uint64
-	ForwardedDown uint64
-	Kicks         uint64
+	ClientFrames      uint64
+	LogicFrames       uint64
+	UnknownClient     uint64 // 目标 conn 不存在
+	BadEnvelope       uint64
+	ForwardedUp       uint64
+	ForwardedDown     uint64
+	Kicks             uint64
 	ReconnectRejected uint64 // 重连被拒（验签/路由失败）
+	// EnterMissing：配了 EnterService 但那个节点没连上（登录被本地拒绝）。
+	EnterMissing uint64
 }
 
 // statsCounters 是 Stats 的原子实现（字段与 Stats 一一对应）。
@@ -127,6 +133,7 @@ type statsCounters struct {
 	forwardedUp   atomic.Uint64
 	forwardedDown atomic.Uint64
 	kicks         atomic.Uint64
+	enterMissing  atomic.Uint64
 	// 重连请求被拒（验签失败 / 找不到归属节点）
 	reconnectRejected atomic.Uint64
 }
@@ -150,13 +157,14 @@ func New(sess *session.Table, now func() uint32, gateName string, mq MQ, opts Op
 // Stats 返回计数器的快照。
 func (h *Hub) Stats() Stats {
 	return Stats{
-		ClientFrames:  h.stats.clientFrames.Load(),
-		LogicFrames:   h.stats.logicFrames.Load(),
-		UnknownClient: h.stats.unknownClient.Load(),
-		BadEnvelope:   h.stats.badEnvelope.Load(),
-		ForwardedUp:   h.stats.forwardedUp.Load(),
-		ForwardedDown: h.stats.forwardedDown.Load(),
-		Kicks:         h.stats.kicks.Load(),
+		ClientFrames:      h.stats.clientFrames.Load(),
+		LogicFrames:       h.stats.logicFrames.Load(),
+		UnknownClient:     h.stats.unknownClient.Load(),
+		BadEnvelope:       h.stats.badEnvelope.Load(),
+		ForwardedUp:       h.stats.forwardedUp.Load(),
+		ForwardedDown:     h.stats.forwardedDown.Load(),
+		Kicks:             h.stats.kicks.Load(),
+		EnterMissing:      h.stats.enterMissing.Load(),
 		ReconnectRejected: h.stats.reconnectRejected.Load(),
 	}
 }
@@ -268,22 +276,24 @@ func (h *Hub) RemoveClient(connID string) {
 	delete(h.evictedSessions, connID)
 	h.mu.Unlock()
 
-	s := h.sess.Unbind(connID)
-	if s == nil && wasEvicted {
-		// 顶号：会话已经被新连接挤走，但这条连接此刻才真正关闭。
-		// 用记下来的旧会话发断开通知——否则 user/entity 是空的，逻辑层的旧实体永远不退役。
-		s = &evicted
+	// 主属主要在摘表之前拿：近期会话（重连路由）只记它。
+	primary, hadPrimary := h.sess.ByConn(connID)
+
+	// 多 service：这条连接上可能挂着好几个实体（各在不同节点），**逐个**通知它们退役。
+	sessions := h.sess.UnbindAll(connID)
+	if wasEvicted {
+		// 顶号：会话已经被新连接挤走（UnbindAll 拿不到），用记下来的旧会话补一条。
+		sessions = append(sessions, evicted)
 	}
-	var userID, entityID, nodeID string
-	if s != nil {
-		userID, entityID, nodeID = s.UserID, s.EntityID, s.NodeID
-		log.Printf("[%s] 断开 user=%s entity=%s（顶号: %v）", connID, userID, entityID, wasEvicted)
-		h.unsubscribeEntity(entityID) // 会话没了：gate_mq 订阅同步退掉
+	if len(sessions) == 0 {
+		// 未登录连接（或只走过 EnterService、还没有实体）：保留旧的"空断开"通知。
+		sessions = []session.Session{{ConnID: connID}}
+	}
+
+	if hadPrimary && !wasEvicted && primary.UserID != "" {
 		// 记入“近期会话”：重连路由要用（会话表里已经没它了）。
 		// 顶号的不记——旧实体马上要退役，重连它没有意义。
-		if !wasEvicted && userID != "" {
-			h.noteRecent(connID, *s)
-		}
+		h.noteRecent(connID, primary)
 	}
 
 	// 注意：这里**不 Release 目录**。断开后目录记录留着（TTL 自然过期），
@@ -291,17 +301,23 @@ func (h *Hub) RemoveClient(connID string) {
 	// 发接管通知（而不是默默双写）。RefreshSessions 只续期会话表里的在线连接，
 	// 所以记录不会因离线而永生。
 
-	body, err := protoMarshal(&pb.ClientDisconnect{
-		ConnId:   connID,
-		UserId:   userID,   // 未登录为空
-		EntityId: entityID, // 同上
-		Error:    disconnectReason(wasEvicted),
-	})
-	if err != nil {
-		return
+	for _, s := range sessions {
+		if s.EntityID != "" {
+			log.Printf("[%s] 断开 user=%s entity=%s node=%s（顶号: %v）", connID, s.UserID, s.EntityID, s.NodeID, wasEvicted)
+			h.unsubscribeEntity(s.EntityID) // 会话没了：gate_mq 订阅同步退掉
+		}
+		body, err := protoMarshal(&pb.ClientDisconnect{
+			ConnId:   connID,
+			UserId:   s.UserID,   // 未登录为空
+			EntityId: s.EntityID, // 同上
+			Error:    disconnectReason(wasEvicted),
+		})
+		if err != nil {
+			continue
+		}
+		// 投给**该实体所属的节点**：会话已经不在了，按 conn 查节点会退化到"任选一个"。
+		h.sendToNode(s.NodeID, "gate.clientDisconnect", pb.MsgType_MSG_NOTIFY, 0, body)
 	}
-	// 投给**旧会话所属的节点**：会话已经不在了，按 conn 查节点会退化到"任选一个"。
-	h.sendToNode(nodeID, "gate.clientDisconnect", pb.MsgType_MSG_NOTIFY, 0, body)
 }
 
 // disconnectReason 把"断开原因"变成协议里的错误码：顶号 = 4（DUPLICATE_LOGIN），普通断开 = 0。
@@ -373,6 +389,14 @@ func (h *Hub) RemoveLogic(nodeID string) {
 	delete(h.logics, nodeID)
 	h.mu.Unlock()
 	log.Printf("逻辑节点断开: %s（剩 %d 个）", nodeID, h.logicCount())
+}
+
+// hasLogic 指定节点是否已经连入（EnterNode 路由用：配了但没连上时要拒绝，而不是猜）。
+func (h *Hub) hasLogic(nodeID string) bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	_, ok := h.logics[nodeID]
+	return ok
 }
 
 // LogicCount 已接入的逻辑节点数。

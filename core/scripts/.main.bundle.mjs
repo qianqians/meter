@@ -29,6 +29,14 @@ function defaultConfig() {
     node: { id: "" },
     gates: [],
     session: { graceMs: 3e4 },
+    workQueue: {
+      enabled: false,
+      url: "nats://127.0.0.1:4222",
+      stream: "METER_SVC",
+      subjects: ["svc.>"],
+      ackWaitMs: 3e4,
+      maxDeliver: -1
+    },
     storage: {
       enabled: false,
       pgUrl: "postgres://127.0.0.1:5432/meter",
@@ -51,6 +59,20 @@ function validateConfig(cfg) {
   }
   if (cfg.session.graceMs < 0) {
     throw new Error("session.graceMs \u4E0D\u80FD\u4E3A\u8D1F");
+  }
+  if (cfg.workQueue.enabled) {
+    if (!cfg.workQueue.url) throw new Error("workQueue.enabled=true \u4F46 url \u4E3A\u7A7A");
+    if (!/^[A-Za-z0-9_-]+$/.test(cfg.workQueue.stream)) {
+      throw new Error(`workQueue.stream \u53EA\u5141\u8BB8\u5B57\u6BCD\u6570\u5B57\u3001- \u4E0E _: ${cfg.workQueue.stream}`);
+    }
+    if (cfg.workQueue.subjects.length === 0) throw new Error("workQueue.subjects \u81F3\u5C11\u8981\u6709\u4E00\u6761");
+    for (const s of cfg.workQueue.subjects) {
+      if (!s) throw new Error("workQueue.subjects \u91CC\u6709\u7A7A subject");
+    }
+    if (cfg.workQueue.ackWaitMs <= 0) throw new Error("workQueue.ackWaitMs \u5FC5\u987B\u5927\u4E8E 0");
+    if (cfg.workQueue.maxDeliver < -1 || cfg.workQueue.maxDeliver === 0) {
+      throw new Error("workQueue.maxDeliver \u53D6 -1\uFF08\u4E0D\u9650\uFF09\u6216 >= 1");
+    }
   }
   if (cfg.storage.enabled) {
     if (!cfg.storage.pgUrl) throw new Error("storage.enabled=true \u4F46 pg_url \u4E3A\u7A7A");
@@ -81,6 +103,20 @@ function dumpConfig(cfg) {
     "//gates": "\u8981\u8FDE\u5165\u7684 gate\uFF08\u903B\u8F91\u5C42\u4E3B\u52A8\u8FDE\uFF0C\u81F3\u5C11\u4E00\u53F0\uFF09",
     gates: cfg.gates,
     session: { "//graceMs": "\u65AD\u7EBF\u5BBD\u9650\u671F\uFF1A\u6389\u7EBF\u540E\u5B9E\u4F53\u4FDD\u7559\u8FD9\u4E48\u4E45\uFF0C\u671F\u95F4\u91CD\u8FDE\u65E0\u611F\u7EED\u73A9\uFF1B0 = \u7ACB\u5373\u9000\u5F79", graceMs: cfg.session.graceMs },
+    workQueue: {
+      "//enabled": "false = \u8FDB\u7A0B\u5185\u5185\u5B58\u961F\u5217\uFF08\u5355\u8282\u70B9\u672C\u5730\uFF1B\u91CD\u542F\u4E22\u6D88\u606F\uFF09",
+      enabled: cfg.workQueue.enabled,
+      "//url": "NATS \u8FDE\u63A5\u4E32\uFF08\u9700\u8981\u670D\u52A1\u7AEF\u5F00 JetStream\uFF09",
+      url: cfg.workQueue.url,
+      "//stream": "JetStream stream \u540D\uFF08\u4E0D\u5B58\u5728\u4F1A\u81EA\u52A8\u5EFA\uFF09\uFF1B\u53EA\u5141\u8BB8\u5B57\u6BCD\u6570\u5B57\u3001- \u4E0E _",
+      stream: cfg.workQueue.stream,
+      "//subjects": "stream \u8986\u76D6\u7684 subject\uFF0C\u8981\u76D6\u4F4F\u5404 service \u7684 svc.{name}",
+      subjects: cfg.workQueue.subjects,
+      "//ackWaitMs": "\u7B49 ack \u7684\u6BEB\u79D2\u6570\uFF1Bhandler \u8D85\u65F6\u4F1A\u91CD\u6295\uFF08\u5FC5\u987B\u5E42\u7B49\uFF09",
+      ackWaitMs: cfg.workQueue.ackWaitMs,
+      "//maxDeliver": "-1 = \u4E0D\u9650\u6B21\u6570\uFF1B\u574F\u6D88\u606F\u4F1A\u4E00\u76F4\u91CD\u8BD5\uFF0C\u53EA\u80FD\u9760\u4FEE\u4EE3\u7801",
+      maxDeliver: cfg.workQueue.maxDeliver
+    },
     storage: {
       "//enabled": "false = \u7EAF\u5185\u5B58\u8282\u70B9\uFF08\u4E0D\u5B58\u6863\uFF09\uFF1Btrue \u9700\u8981 PG + Redis \u90FD\u5728",
       enabled: cfg.storage.enabled,
@@ -307,8 +343,10 @@ var GateForwardClientRequestServiceSchema = /* @__PURE__ */ messageDesc5(file_lo
 
 // src/gen/logic_logic_pb.ts
 import { fileDesc as fileDesc6, messageDesc as messageDesc6 } from "@bufbuild/protobuf/codegenv2";
-var file_logic_logic = /* @__PURE__ */ fileDesc6("ChFsb2dpY19sb2dpYy5wcm90bxICZnciaQoSSHViU2Vzc2lvblJlcGxhY2VkEg8KB3VzZXJfaWQYASABKAkSEQoJZW50aXR5X2lkGAIgASgJEhEKCWdhdGVfbmFtZRgDIAEoCRIPCgdjb25uX2lkGAQgASgJEgsKA3NlcRgFIAEoBCJVCg9Dcm9zc0NhbGxOb3RpZnkSDwoHc3JjX2h1YhgBIAEoCRIOCgZtZXRob2QYAiABKAkSDwoHY29udGVudBgDIAEoDBIQCgh0cmFjZV9pZBgEIAEoCUIUWhJtZXRlci9zY2hlbWEvcGI7cGJiBnByb3RvMw");
+var file_logic_logic = /* @__PURE__ */ fileDesc6("ChFsb2dpY19sb2dpYy5wcm90bxICZnciaQoSSHViU2Vzc2lvblJlcGxhY2VkEg8KB3VzZXJfaWQYASABKAkSEQoJZW50aXR5X2lkGAIgASgJEhEKCWdhdGVfbmFtZRgDIAEoCRIPCgdjb25uX2lkGAQgASgJEgsKA3NlcRgFIAEoBCKhAQoRSHViU2Vzc2lvbkhhbmRvZmYSDwoHdXNlcl9pZBgBIAEoCRIRCgllbnRpdHlfaWQYAiABKAkSEQoJZ2F0ZV9uYW1lGAMgASgJEg8KB2Nvbm5faWQYBCABKAkSCwoDc2VxGAUgASgEEhEKCWZyb21fbm9kZRgGIAEoCRITCgtlbnRpdHlfdHlwZRgHIAEoCRIPCgdjb250ZW50GAggASgMIkIKF0h1YlNlc3Npb25IYW5kb2ZmUmVzdWx0EgoKAm9rGAEgASgIEg4KBnJlYXNvbhgCIAEoCRILCgNzZXEYAyABKAQiaAoUQ2xpZW50UmVxdWVzdFNlcnZpY2USDwoHc2VydmljZRgBIAEoCRIMCgRnYXRlGAIgASgJEg8KB2Nvbm5faWQYAyABKAkSDwoHdXNlcl9pZBgEIAEoCRIPCgdjb250ZW50GAUgASgMIlUKD0Nyb3NzQ2FsbE5vdGlmeRIPCgdzcmNfaHViGAEgASgJEg4KBm1ldGhvZBgCIAEoCRIPCgdjb250ZW50GAMgASgMEhAKCHRyYWNlX2lkGAQgASgJQhRaEm1ldGVyL3NjaGVtYS9wYjtwYmIGcHJvdG8z");
 var HubSessionReplacedSchema = /* @__PURE__ */ messageDesc6(file_logic_logic, 0);
+var HubSessionHandoffSchema = /* @__PURE__ */ messageDesc6(file_logic_logic, 1);
+var HubSessionHandoffResultSchema = /* @__PURE__ */ messageDesc6(file_logic_logic, 2);
 
 // src/entity.ts
 import {
@@ -849,6 +887,24 @@ function ticketSubject(nodeId) {
 }
 function createLogicServer(opts) {
   const { nodeId } = opts;
+  const onLogin = opts.onLogin;
+  if (!opts.enterService && !onLogin) {
+    throw new Error("createLogicServer \u9700\u8981 onLogin \u6216 enterService \u4E4B\u4E00");
+  }
+  if (opts.enterService) {
+    if (!opts.workQueue || !opts.serviceState) {
+      throw new Error("enterService \u9700\u8981 workQueue \u4E0E serviceState\uFF08\u57FA\u7C7B\u7528\u5B83\u4EEC\u6295\u9012\u4E0E\u8BB0\u8D26\uFF09");
+    }
+    opts.enterService.attach({ nodeId, queue: opts.workQueue, state: opts.serviceState });
+  }
+  if (opts.services && opts.services.length > 0) {
+    if (!opts.workQueue) {
+      throw new Error("services \u9700\u8981 workQueue\uFF08\u6BCF\u4E2A service \u5728\u81EA\u5DF1\u7684\u961F\u5217\u4E0A\u6D88\u8D39\uFF09");
+    }
+    for (const svc of opts.services) {
+      svc.attach({ nodeId, queue: opts.workQueue });
+    }
+  }
   const view = opts.view ?? (() => new Uint8Array(0));
   const entities = /* @__PURE__ */ new Map();
   const byUser = /* @__PURE__ */ new Map();
@@ -864,7 +920,11 @@ function createLogicServer(opts) {
     claimFailed: 0,
     replacedByOther: 0,
     reconnects: 0,
-    reconnectMissed: 0
+    reconnectMissed: 0,
+    handoffs: 0,
+    handoffsIn: 0,
+    handoffMissed: 0,
+    nodeTimeouts: 0
   };
   const links = new Map(opts.gates.map((g) => [g.name, g.transport]));
   function sendToGate(gateName, bytes) {
@@ -905,6 +965,55 @@ function createLogicServer(opts) {
         toBinary4(HubClaimUserSchema, create4(HubClaimUserSchema, { userId, entityId, connId }))
       ));
     });
+  }
+  const nodePending = /* @__PURE__ */ new Map();
+  let nextNodeCallback = 1;
+  const nodeRequestMs = opts.nodeRequestMs ?? 2e3;
+  function requestNode(target, method, body, timeoutMs = nodeRequestMs) {
+    if (!opts.bus) return Promise.reject(new Error("\u6CA1\u6709\u8282\u70B9\u603B\u7EBF"));
+    const bus = opts.bus;
+    const callbackId = nextNodeCallback++;
+    if (nextNodeCallback > 4294967295) nextNodeCallback = 1;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        nodePending.delete(callbackId);
+        stats.nodeTimeouts++;
+        reject(new Error(`\u8282\u70B9 ${target} \u6CA1\u5728 ${timeoutMs}ms \u5185\u56DE ${method}`));
+      }, timeoutMs);
+      nodePending.set(callbackId, { resolve, reject, timer });
+      bus.publish(
+        ticketSubject(target),
+        envelopeBytes(1 /* MSG_REQUEST */, method, callbackId, 0, body)
+      );
+    });
+  }
+  async function handoffToOwner(ownerNode, m) {
+    try {
+      const rsp = await requestNode(
+        ownerNode,
+        "hub.sessionHandoff",
+        toBinary4(HubSessionHandoffSchema, create4(HubSessionHandoffSchema, {
+          userId: m.userId,
+          entityId: m.entityId,
+          gateName: m.gateName,
+          connId: m.connId,
+          seq: m.seq,
+          fromNode: nodeId,
+          entityType: m.entityType,
+          content: m.content
+        }))
+      );
+      if (rsp.status !== 0) return void 0;
+      const result = fromBinary3(HubSessionHandoffResultSchema, rsp.body);
+      if (!result.ok) {
+        stats.handoffMissed++;
+        return void 0;
+      }
+      return { seq: result.seq };
+    } catch {
+      stats.handoffMissed++;
+      return void 0;
+    }
   }
   function onOwnerInfo(callbackId, status, body) {
     const p = claimPending.get(callbackId);
@@ -1078,7 +1187,32 @@ function createLogicServer(opts) {
           kick(fwd.connId, gateName, ERR.TARGET_BUSY, "\u8282\u70B9\u6B63\u5728\u505C\u673A");
           return;
         }
-        const decision = opts.onLogin(login, { connId: fwd.connId, gateName });
+        if (opts.enterService) {
+          const ctx = { gateName, connId: fwd.connId, content: fwd.content };
+          let userId;
+          try {
+            userId = await opts.enterService.login(ctx);
+          } catch (e) {
+            stats.loginRejected++;
+            kick(fwd.connId, gateName, ERR.NOT_AUTHED, e instanceof Error ? e.message : String(e));
+            return;
+          }
+          if (!userId) {
+            stats.loginRejected++;
+            kick(fwd.connId, gateName, ERR.NOT_AUTHED, "\u8BA4\u8BC1\u5931\u8D25");
+            return;
+          }
+          try {
+            await opts.enterService.enterService(userId, ctx);
+          } catch (e) {
+            stats.loginRejected++;
+            kick(fwd.connId, gateName, ERR.UNKNOWN, e instanceof Error ? e.message : String(e));
+            return;
+          }
+          stats.logins++;
+          return;
+        }
+        const decision = onLogin(login, { connId: fwd.connId, gateName });
         if (!decision.ok) {
           stats.loginRejected++;
           kick(fwd.connId, gateName, decision.code, decision.detail);
@@ -1095,6 +1229,21 @@ function createLogicServer(opts) {
         }
         const prev = claim.prev;
         if (prev && prev.nodeId !== nodeId && opts.bus) {
+          const handoff = await handoffToOwner(prev.nodeId, {
+            userId: decision.userId,
+            entityId: decision.entityId,
+            // 与属主内存里的不一致时它会回 miss
+            gateName,
+            connId: fwd.connId,
+            seq: claim.seq,
+            entityType: decision.entityType,
+            content: decision.content
+          });
+          if (handoff) {
+            sessionSeq.set(decision.userId, handoff.seq);
+            stats.handoffs++;
+            return;
+          }
           opts.bus.publish(ticketSubject(prev.nodeId), envelopeBytes(
             3 /* MSG_NOTIFY */,
             "hub.sessionReplaced",
@@ -1244,11 +1393,77 @@ function createLogicServer(opts) {
       stats.badEnvelope++;
       return;
     }
-    if (env.method !== "hub.sessionReplaced") {
-      stats.badEnvelope++;
+    if (env.msgType === 2 /* MSG_RESPONSE */) {
+      const p = nodePending.get(env.callbackId);
+      if (!p) {
+        stats.badEnvelope++;
+        return;
+      }
+      nodePending.delete(env.callbackId);
+      clearTimeout(p.timer);
+      p.resolve({ status: env.status, body: env.body });
       return;
     }
-    onSessionReplaced(fromBinary3(HubSessionReplacedSchema, env.body));
+    switch (env.method) {
+      case "hub.sessionReplaced":
+        onSessionReplaced(fromBinary3(HubSessionReplacedSchema, env.body));
+        return;
+      case "hub.sessionHandoff":
+        await onSessionHandoff(env.callbackId, fromBinary3(HubSessionHandoffSchema, env.body));
+        return;
+      default:
+        stats.badEnvelope++;
+        return;
+    }
+  }
+  async function onSessionHandoff(callbackId, m) {
+    const reply = (result) => {
+      if (!opts.bus) return;
+      opts.bus.publish(
+        ticketSubject(m.fromNode || opts.nodeId),
+        envelopeBytes(
+          2 /* MSG_RESPONSE */,
+          "hub.sessionHandoff",
+          callbackId,
+          0,
+          toBinary4(HubSessionHandoffResultSchema, create4(HubSessionHandoffResultSchema, {
+            ok: result.ok,
+            reason: result.reason ?? "",
+            seq: result.seq ?? 0n
+          }))
+        )
+      );
+    };
+    const e = byUser.get(m.userId);
+    if (!e) {
+      reply({ ok: false, reason: "no_entity" });
+      return;
+    }
+    if (e.id !== m.entityId) {
+      reply({ ok: false, reason: "entity_mismatch" });
+      return;
+    }
+    if (!links.has(m.gateName)) {
+      reply({ ok: false, reason: "no_gate" });
+      return;
+    }
+    let seq;
+    try {
+      seq = (await claimUser(m.userId, e.id, m.gateName, m.connId)).seq;
+    } catch {
+      reply({ ok: false, reason: "claim_failed" });
+      return;
+    }
+    sessionSeq.set(m.userId, seq);
+    if (e.connId !== void 0 && e.gateName !== void 0) {
+      kick(e.connId, e.gateName, ERR.DUPLICATE_LOGIN, "\u8BE5\u8D26\u53F7\u5DF2\u5728\u522B\u5904\u767B\u5F55");
+    }
+    cancelGrace(e.id);
+    e.rebind(m.connId, m.gateName);
+    stats.rebinds++;
+    stats.handoffsIn++;
+    announcePlayer(m.gateName, m.connId, m.userId, e.id, m.entityType || e.type, m.content);
+    reply({ ok: true, seq });
   }
   const disposeBus = opts.bus?.subscribe(ticketSubject(nodeId), (body) => {
     void onNodeMessage(body);
@@ -1283,6 +1498,11 @@ function createLogicServer(opts) {
       if (shuttingDown) return;
       shuttingDown = true;
       for (const id of [...graceTimers.keys()]) cancelGrace(id);
+      for (const p of nodePending.values()) {
+        clearTimeout(p.timer);
+        p.reject(new Error("\u8282\u70B9\u505C\u673A"));
+      }
+      nodePending.clear();
       await Promise.allSettled([...entities.values()].map((e) => e.fence()));
       await Promise.allSettled([...pendingSaves]);
       await Promise.allSettled([...entities.values()].map((e) => trackSaveAndWait(e)));
@@ -1290,6 +1510,7 @@ function createLogicServer(opts) {
         destroyEntity(e.id, "disconnect");
       }
       await Promise.allSettled([...pendingSaves]);
+      await Promise.allSettled((opts.services ?? []).map((svc) => svc.stop()));
       disposeBus?.();
     }
   };
@@ -1629,7 +1850,119 @@ async function createRedisCache(opts) {
   return { cache, client, close: () => client.quit().then(() => void 0) };
 }
 
+// src/workqueue.ts
+import { AckPolicy } from "nats";
+function createMemoryWorkQueue() {
+  const items = [];
+  const consumers = [];
+  const sameMsg = (a, subject, msgId) => msgId !== void 0 && a.subject === subject && a.msgId === msgId;
+  const queue = {
+    async publish(subject, body, opts) {
+      if (opts?.msgId !== void 0 && items.some((it) => sameMsg(it, subject, opts.msgId))) {
+        return;
+      }
+      items.push({ subject, body, msgId: opts?.msgId });
+    },
+    consume(subject, durable, handler) {
+      const c = { subject, durable, handler, stopped: false };
+      consumers.push(c);
+      return {
+        async stop() {
+          c.stopped = true;
+        }
+      };
+    },
+    async deliver() {
+      for (const it of [...items]) {
+        const c = consumers.find((x) => !x.stopped && x.subject === it.subject);
+        if (!c) continue;
+        const idx = items.indexOf(it);
+        if (idx < 0) continue;
+        try {
+          await c.handler(it.body, it.msgId);
+        } catch {
+          continue;
+        }
+        if (items[idx] === it) items.splice(idx, 1);
+      }
+      return items.length;
+    },
+    pending(subject) {
+      return subject === void 0 ? items.length : items.filter((it) => it.subject === subject).length;
+    },
+    pendingMsgIds() {
+      return items.flatMap((it) => it.msgId === void 0 ? [] : [it.msgId]);
+    },
+    async close() {
+      for (const c of consumers) c.stopped = true;
+      consumers.length = 0;
+    }
+  };
+  return queue;
+}
+async function createJetStreamWorkQueue(nc, opts) {
+  const js = nc.jetstream();
+  const jsm = await nc.jetstreamManager();
+  const ackWaitMs = opts.ackWaitMs ?? 3e4;
+  const maxDeliver = opts.maxDeliver ?? -1;
+  const ensureStream = async () => {
+    try {
+      await jsm.streams.info(opts.stream);
+    } catch {
+      await jsm.streams.add({ name: opts.stream, subjects: opts.subjects });
+    }
+  };
+  await ensureStream();
+  const consumers = [];
+  return {
+    async publish(subject, body, publishOpts) {
+      await js.publish(subject, body, publishOpts?.msgId ? { msgID: publishOpts.msgId } : void 0);
+    },
+    consume(subject, durable, handler) {
+      const state = { stop: () => {
+      } };
+      consumers.push(state);
+      void (async () => {
+        try {
+          await jsm.consumers.info(opts.stream, durable);
+        } catch {
+          await jsm.consumers.add(opts.stream, {
+            durable_name: durable,
+            ack_policy: AckPolicy.Explicit,
+            ack_wait: ackWaitMs * 1e6,
+            // 纳秒
+            max_deliver: maxDeliver,
+            filter_subject: subject
+          });
+        }
+        const consumer = await js.consumers.get(opts.stream, durable);
+        const iter = await consumer.consume();
+        state.stop = () => void iter.stop();
+        for await (const m of iter) {
+          try {
+            await handler(m.data, m.headers?.get?.("nats-msg-id") ?? void 0);
+            m.ack();
+          } catch {
+            m.nak();
+          }
+        }
+      })().catch(() => {
+      });
+      return {
+        async stop() {
+          state.stop();
+        }
+      };
+    },
+    async close() {
+      for (const c of consumers) c.stop();
+      consumers.length = 0;
+    }
+  };
+}
+
 // src/main.ts
+import { connect } from "nats";
 async function main() {
   const args = process.argv.slice(2);
   const configPath = flagValue(args, "-config") ?? "";
@@ -1641,6 +1974,21 @@ async function main() {
   const cfg = await loadConfig(configPath);
   const nodeId = cfg.node.id || `node-${process.pid}`;
   const storage = cfg.storage.enabled ? await openStorage(cfg) : void 0;
+  let workQueue;
+  let natsConn;
+  if (cfg.workQueue.enabled) {
+    natsConn = await connect({ servers: cfg.workQueue.url });
+    workQueue = await createJetStreamWorkQueue(natsConn, {
+      stream: cfg.workQueue.stream,
+      subjects: cfg.workQueue.subjects,
+      ackWaitMs: cfg.workQueue.ackWaitMs,
+      maxDeliver: cfg.workQueue.maxDeliver
+    });
+    console.log(`[main] \u5DE5\u4F5C\u961F\u5217\uFF1AJetStream ${cfg.workQueue.url} stream=${cfg.workQueue.stream} ack_wait=${cfg.workQueue.ackWaitMs}ms max_deliver=${cfg.workQueue.maxDeliver}`);
+  } else {
+    workQueue = createMemoryWorkQueue();
+    console.log("[main] \u5DE5\u4F5C\u961F\u5217\uFF1A\u5185\u5B58\uFF08\u5355\u8282\u70B9\uFF1B\u91CD\u542F\u4E22\u6D88\u606F\uFF09");
+  }
   const links = [];
   for (const g of cfg.gates) {
     const hs = await connectGate({ host: g.host, port: g.port, nodeId });
@@ -1651,6 +1999,7 @@ async function main() {
     gates: links,
     nodeId,
     graceMs: cfg.session.graceMs,
+    workQueue,
     onLogin: (login) => {
       if (!login.token) return { ok: false, code: 4, detail: "no token" };
       return {
@@ -1676,6 +2025,7 @@ async function main() {
       await server.shutdown();
       for (const l of links) l.close();
       await storage?.close();
+      await natsConn?.close();
     } catch (err) {
       console.error("[main] \u505C\u673A\u672A\u5B8C\u6210\uFF08\u5F3A\u9000\uFF09:", err);
     }

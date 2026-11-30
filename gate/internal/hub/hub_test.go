@@ -722,3 +722,58 @@ func TestNormalDisconnectHasNoErrorCode(t *testing.T) {
 		t.Fatalf("普通断开也要带 entity: %+v", &d)
 	}
 }
+
+// ---------------- 多 service：一条连接多个实体 ----------------
+
+// 上行按 entity 路由：两个实体在两个节点，各自只收到发给自己的
+func TestClientRequestRoutedByEntity(t *testing.T) {
+	h, sess := newHub()
+	client, nScene, nGuild := &fakePeer{}, &fakePeer{}, &fakePeer{}
+	h.AddClient("c1", client)
+	h.AddLogic("n-scene", nScene)
+	h.AddLogic("n-guild", nGuild)
+
+	sess.Bind(session.Session{ConnID: "c1", UserID: "u1", EntityID: "e-scene", NodeID: "n-scene"})
+	sess.Bind(session.Session{ConnID: "c1", UserID: "u1", EntityID: "e-guild", NodeID: "n-guild"})
+
+	h.OnClient("c1", &pb.Envelope{MsgType: pb.MsgType_MSG_REQUEST, Method: "guild.invite", CallbackId: 9},
+		&pb.ClientUplink{Body: &pb.ClientUplink_Call{Call: &pb.CallEntity{EntityId: "e-guild"}}})
+
+	if nGuild.count() != 1 || nScene.count() != 0 {
+		t.Fatalf("应只投给实体所在的节点: guild=%d scene=%d", nGuild.count(), nScene.count())
+	}
+	var body pb.ClientRequestHub
+	if err := proto.Unmarshal(nGuild.last().GetBody(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.GetEntityId() != "e-guild" || body.GetMethod() != "guild.invite" {
+		t.Fatalf("转发内容不对: %+v", &body)
+	}
+}
+
+// 断开时逐个通知：这条连接上的每个实体都要收到自己的 ClientDisconnect（否则对象永远不退役）
+func TestDisconnectNotifiesEveryEntityOwner(t *testing.T) {
+	h, sess := newHub()
+	client, nScene, nGuild := &fakePeer{}, &fakePeer{}, &fakePeer{}
+	h.AddClient("c1", client)
+	h.AddLogic("n-scene", nScene)
+	h.AddLogic("n-guild", nGuild)
+
+	sess.Bind(session.Session{ConnID: "c1", UserID: "u1", EntityID: "e-scene", NodeID: "n-scene"})
+	sess.Bind(session.Session{ConnID: "c1", UserID: "u1", EntityID: "e-guild", NodeID: "n-guild"})
+
+	h.RemoveClient("c1")
+
+	check := func(p *fakePeer, want string) {
+		t.Helper()
+		var d pb.ClientDisconnect
+		if err := proto.Unmarshal(p.last().GetBody(), &d); err != nil {
+			t.Fatalf("%s 没收到断开通知: %v", want, err)
+		}
+		if d.GetEntityId() != want || d.GetConnId() != "c1" || d.GetUserId() != "u1" {
+			t.Fatalf("%s 收到的断开内容不对: %+v", want, &d)
+		}
+	}
+	check(nScene, "e-scene")
+	check(nGuild, "e-guild")
+}

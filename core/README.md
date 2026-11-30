@@ -54,6 +54,70 @@ rpc.register('entity.attack', AttackRequestSchema, AttackResultSchema,
   并发恰好一次、`fence()` 只覆盖调用那一刻已入队的调用、`close()` 丢弃排队中的并把等待方 reject
 - 实体销毁：排队中的调用被丢弃（不回包），之后到达的调用计入 `stats.closed`
 
+## 入口服务（`src/enter_service.ts`）
+
+玩家同时处于多个 service 时，登录先到**入口节点**：认证 + 扇出，自己不建实体。
+
+```ts
+class MyEnterService extends EnterService {
+  constructor() {
+    // 目标 service：名字 + 持有它对象的节点（subject 默认 svc.{name}）
+    super([{ name: 'scene', node: 'n-scene' }, { name: 'guild', node: 'n-guild' }]);
+  }
+  async login(ctx) {
+    return verifyToken(fromBinary(LoginSchema, ctx.content).token) ?? null; // null = 拒绝
+  }
+  async enterService(userId, ctx) {
+    // 场景先行：先发 scene，其余不是必须成功
+    for (const svc of ['scene', 'guild']) {
+      await this.requestService(create(ClientRequestServiceSchema, {
+        service: svc, gate: ctx.gateName, connId: ctx.connId, userId, content: ctx.content,
+      }));
+    }
+  }
+}
+
+createLogicServer({ gates, nodeId, enterService: new MyEnterService(), workQueue, serviceState });
+```
+
+基类的 `requestService` 负责"至少一次 + 幂等 + 记账"：msgId = `user:service:conn`，投出去之后才写
+`svc:{userId}`。`onLogin` 与 `enterService` 二选一（两个都不给启动即报错）。
+
+## 接收端（`src/service.ts`）：每个 service 一条队列
+
+```ts
+class SceneService extends Service {
+  constructor() { super('scene'); }           // subject / durable 默认都是 svc.scene
+  async onRequestService(req) {
+    // 幂等：`createPlayer` 自带顶号三条规则（同 user+同 id → rebind，没有才建），
+    // 队列重投同一条请求时不用额外判断。建完会通知 gate 绑会话（客户端由此拿到 LoginResult）。
+    this.host.createPlayer({
+      userId: req.userId, entityId: `e-${req.userId}`, entityType: 'player',
+      gateName: req.gate, connId: req.connId, content: new Uint8Array(0),
+    });
+  }
+}
+
+createLogicServer({ gates, nodeId, workQueue, services: [new SceneService()] });
+```
+
+基类负责订阅、解析、ack 与停机停消费；子类只写"收到后怎么办"，**resolve = ack**。
+
+队列本身由配置决定（`workQueue` 段）：
+
+```jsonc
+"workQueue": {
+  "enabled": true,                 // false = 进程内内存队列（单节点本地，重启丢消息）
+  "url": "nats://127.0.0.1:4222",  // 服务端要开 JetStream
+  "stream": "METER_SVC",
+  "subjects": ["svc.>"],           // 要盖住各 service 的 svc.{name}
+  "ackWaitMs": 30000,              // handler 超时会重投（所以必须幂等）
+  "maxDeliver": -1                 // -1 = 不限次数
+}
+```
+
+durable 名由 `Service` 决定（`svc_{name}`，不能带点），同一 service 的多个节点共用它才是队列组。
+
 ## 存储（`src/storage/`）
 
 形状取自 go-zero 的 `sqlc.CachedConn` + `cache.cacheNode`，按本项目改成**文档粒度 + 写穿 + TTL 淘汰**：

@@ -48,13 +48,22 @@ func (h *Hub) OnClient(connID string, env *pb.Envelope, up *pb.ClientUplink) {
 		if env.GetMsgType() == pb.MsgType_MSG_RESPONSE {
 			// ② 客户端对服务端 CallEntity{REQUEST} 的回包：
 			// 配对靠 callback_id，逻辑层只关心"哪个实体回的什么"，不关心在哪条连接上。
-			s, ok := h.sess.ByConn(connID)
+			// **按 entity 路由**（多 service：一条连接上可能挂着好几个实体，各在不同节点）。
+			// 老客户端不回填 entity_id 时退回本条连接的主属主。
+			ent := body.Call.GetEntityId()
+			s, ok := h.sess.ByEntity(ent)
+			if !ok {
+				s, ok = h.sess.ByConn(connID)
+			}
 			if !ok {
 				h.unknownClient()
 				return
 			}
+			if ent == "" {
+				ent = s.EntityID
+			}
 			b, err := protoMarshal(&pb.ClientResponseHub{
-				EntityId: s.EntityID,
+				EntityId: ent,
 				// 客户端回包的载荷在 ClientUplink.call.content 里（不是外层 body：
 				// body 是 ClientUplink 包装；错误时客户端把 ErrorCode 放在 content 里）
 				Error:   errorOf(env.GetStatus(), body.Call.GetContent()),
@@ -64,7 +73,7 @@ func (h *Hub) OnClient(connID string, env *pb.Envelope, up *pb.ClientUplink) {
 			if err != nil {
 				return
 			}
-			h.sendToLogic(connID, "gate.clientResponse", pb.MsgType_MSG_RESPONSE, env.GetCallbackId(), b)
+			h.sendToNode(s.NodeID, "gate.clientResponse", pb.MsgType_MSG_RESPONSE, env.GetCallbackId(), b)
 			h.stats.forwardedUp.Add(1)
 			return
 		}
@@ -75,9 +84,25 @@ func (h *Hub) OnClient(connID string, env *pb.Envelope, up *pb.ClientUplink) {
 		// 否则回包（HubCreatePlayerEntity）找不到目标连接。
 		// 同时记下客户端的配对号：结果要等逻辑层裁决（createPlayerEntity / kickOffClient），
 		// 那两条消息里没有它。
+		// 先记配对号：下面即使本地拒绝，也要能回一条 status≠0 的 RESPONSE。
 		h.noteLogin(connID, env.GetCallbackId(), env.GetMethod())
+
+		// EnterService 路由：配了就必须投给它——它是"认证 + 扇出到各 service"的唯一入口，
+		// 投给别人等于把扇出弄丢了。它没连上就本地拒绝（TARGET_BUSY），不猜别的节点。
+		if h.opts.EnterNode != "" && !h.hasLogic(h.opts.EnterNode) {
+			h.stats.enterMissing.Add(1)
+			if p, ok := h.takeLogin(connID); ok {
+				h.answerPending(connID, p, 11, nil) // 11 = TARGET_BUSY
+			}
+			h.kick(connID, 11, "进入服务暂不可用，请稍后重试")
+			return
+		}
+		service := "auth"
+		if h.opts.EnterNode != "" {
+			service = h.opts.EnterNode // 旧字段：service_name 回填 EnterService，便于逻辑侧日志/路由
+		}
 		b, err := protoMarshal(&pb.GateForwardClientRequestService{
-			ServiceName: "auth",
+			ServiceName: service,
 			GateName:    h.gateName,
 			ConnId:      connID,
 			Content:     marshalUplinkMember(up, env),
@@ -85,7 +110,11 @@ func (h *Hub) OnClient(connID string, env *pb.Envelope, up *pb.ClientUplink) {
 		if err != nil {
 			return
 		}
-		h.sendToLogic(connID, "gate.clientLogin", pb.MsgType_MSG_REQUEST, env.GetCallbackId(), b)
+		if h.opts.EnterNode != "" {
+			h.sendToNode(h.opts.EnterNode, "gate.clientLogin", pb.MsgType_MSG_REQUEST, env.GetCallbackId(), b)
+		} else {
+			h.sendToLogic(connID, "gate.clientLogin", pb.MsgType_MSG_REQUEST, env.GetCallbackId(), b)
+		}
 		h.stats.forwardedUp.Add(1)
 
 	case *pb.ClientUplink_Reconnect:
@@ -126,12 +155,18 @@ func (h *Hub) answerHeartbeat(connID string, env *pb.Envelope, req *pb.HeartBeat
 
 // forwardCall 处理 CallEntity：要回包的走 ClientRequestHub，否则走 ClientNotifyHub。
 func (h *Hub) forwardCall(connID string, env *pb.Envelope, call *pb.CallEntity) {
-	s, ok := h.sess.ByConn(connID)
-	if !ok {
+	// 多 service：**先按 entity 找节点**（一条连接上的实体可能分属不同节点），
+	// 找不到再退回本条连接的主属主（怪/NPC 这类没进会话表、或老客户端没填 entity_id）。
+	// 两个都没有 = 未登录上行：丢弃 + 计数（与旧行为一致）。
+	var nodeID string
+	if s, ok := h.sess.ByEntity(call.GetEntityId()); ok {
+		nodeID = s.NodeID
+	} else if s, ok := h.sess.ByConn(connID); ok {
+		nodeID = s.NodeID
+	} else {
 		h.stats.unknownClient.Add(1)
 		return
 	}
-	_ = s // 会话存在即可；目标实体来自 call.entity_id（可能是别的怪/NPC）
 
 	var body []byte
 	var err error
@@ -147,7 +182,7 @@ func (h *Hub) forwardCall(connID string, env *pb.Envelope, call *pb.CallEntity) 
 	if err != nil {
 		return
 	}
-	h.sendToLogic(connID, "gate.clientRequest", env.GetMsgType(), env.GetCallbackId(), body)
+	h.sendToNode(nodeID, "gate.clientRequest", env.GetMsgType(), env.GetCallbackId(), body)
 	h.stats.forwardedUp.Add(1)
 }
 

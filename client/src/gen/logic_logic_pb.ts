@@ -10,7 +10,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file logic_logic.proto.
  */
 export const file_logic_logic: GenFile = /*@__PURE__*/
-  fileDesc("ChFsb2dpY19sb2dpYy5wcm90bxICZnciaQoSSHViU2Vzc2lvblJlcGxhY2VkEg8KB3VzZXJfaWQYASABKAkSEQoJZW50aXR5X2lkGAIgASgJEhEKCWdhdGVfbmFtZRgDIAEoCRIPCgdjb25uX2lkGAQgASgJEgsKA3NlcRgFIAEoBCKhAQoRSHViU2Vzc2lvbkhhbmRvZmYSDwoHdXNlcl9pZBgBIAEoCRIRCgllbnRpdHlfaWQYAiABKAkSEQoJZ2F0ZV9uYW1lGAMgASgJEg8KB2Nvbm5faWQYBCABKAkSCwoDc2VxGAUgASgEEhEKCWZyb21fbm9kZRgGIAEoCRITCgtlbnRpdHlfdHlwZRgHIAEoCRIPCgdjb250ZW50GAggASgMIkIKF0h1YlNlc3Npb25IYW5kb2ZmUmVzdWx0EgoKAm9rGAEgASgIEg4KBnJlYXNvbhgCIAEoCRILCgNzZXEYAyABKAQiVQoPQ3Jvc3NDYWxsTm90aWZ5Eg8KB3NyY19odWIYASABKAkSDgoGbWV0aG9kGAIgASgJEg8KB2NvbnRlbnQYAyABKAwSEAoIdHJhY2VfaWQYBCABKAlCFFoSbWV0ZXIvc2NoZW1hL3BiO3BiYgZwcm90bzM");
+  fileDesc("ChFsb2dpY19sb2dpYy5wcm90bxICZnciaQoSSHViU2Vzc2lvblJlcGxhY2VkEg8KB3VzZXJfaWQYASABKAkSEQoJZW50aXR5X2lkGAIgASgJEhEKCWdhdGVfbmFtZRgDIAEoCRIPCgdjb25uX2lkGAQgASgJEgsKA3NlcRgFIAEoBCKhAQoRSHViU2Vzc2lvbkhhbmRvZmYSDwoHdXNlcl9pZBgBIAEoCRIRCgllbnRpdHlfaWQYAiABKAkSEQoJZ2F0ZV9uYW1lGAMgASgJEg8KB2Nvbm5faWQYBCABKAkSCwoDc2VxGAUgASgEEhEKCWZyb21fbm9kZRgGIAEoCRITCgtlbnRpdHlfdHlwZRgHIAEoCRIPCgdjb250ZW50GAggASgMIkIKF0h1YlNlc3Npb25IYW5kb2ZmUmVzdWx0EgoKAm9rGAEgASgIEg4KBnJlYXNvbhgCIAEoCRILCgNzZXEYAyABKAQiaAoUQ2xpZW50UmVxdWVzdFNlcnZpY2USDwoHc2VydmljZRgBIAEoCRIMCgRnYXRlGAIgASgJEg8KB2Nvbm5faWQYAyABKAkSDwoHdXNlcl9pZBgEIAEoCRIPCgdjb250ZW50GAUgASgMIlUKD0Nyb3NzQ2FsbE5vdGlmeRIPCgdzcmNfaHViGAEgASgJEg4KBm1ldGhvZBgCIAEoCRIPCgdjb250ZW50GAMgASgMEhAKCHRyYWNlX2lkGAQgASgJQhRaEm1ldGVyL3NjaGVtYS9wYjtwYmIGcHJvdG8z");
 
 /**
  * @generated from message fw.HubSessionReplaced
@@ -129,6 +129,43 @@ export const HubSessionHandoffResultSchema: GenMessage<HubSessionHandoffResult> 
   messageDesc(file_logic_logic, 2);
 
 /**
+ * @generated from message fw.ClientRequestService
+ */
+export type ClientRequestService = Message<"fw.ClientRequestService"> & {
+  /**
+   * @generated from field: string service = 1;
+   */
+  service: string;
+
+  /**
+   * @generated from field: string gate = 2;
+   */
+  gate: string;
+
+  /**
+   * @generated from field: string conn_id = 3;
+   */
+  connId: string;
+
+  /**
+   * @generated from field: string user_id = 4;
+   */
+  userId: string;
+
+  /**
+   * @generated from field: bytes content = 5;
+   */
+  content: Uint8Array;
+};
+
+/**
+ * Describes the message fw.ClientRequestService.
+ * Use `create(ClientRequestServiceSchema)` to create a new message.
+ */
+export const ClientRequestServiceSchema: GenMessage<ClientRequestService> = /*@__PURE__*/
+  messageDesc(file_logic_logic, 3);
+
+/**
  * @generated from message fw.CrossCallNotify
  */
 export type CrossCallNotify = Message<"fw.CrossCallNotify"> & {
@@ -158,5 +195,5 @@ export type CrossCallNotify = Message<"fw.CrossCallNotify"> & {
  * Use `create(CrossCallNotifySchema)` to create a new message.
  */
 export const CrossCallNotifySchema: GenMessage<CrossCallNotify> = /*@__PURE__*/
-  messageDesc(file_logic_logic, 3);
+  messageDesc(file_logic_logic, 4);
 
