@@ -307,6 +307,16 @@ export class Entity {
     return this.actor.fence();
   }
 
+  /**
+   * 把一段工作放进本实体的串行队列（定时器 / 外部事件用）：与客户端调用共用同一条队列，
+   * 所以它读写的状态不会和 handler 交错。返回 false = 队列已关闭（实体销毁）。
+   *
+   * 定时器服务把它当作 `TimerScope`（见 timers.ts）：`scope.post` 就是这个方法。
+   */
+  post(job: () => void | Promise<void>): boolean {
+    return this.actor.post(job);
+  }
+
   /** 队列内的真正分派（同一实体串行执行）。 */
   private async runDispatch(method: string, reqBytes: Uint8Array, ctx: CallContext, needsReply: boolean, callbackId: number): Promise<void> {
     const h = this.handlers.get(method);

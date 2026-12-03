@@ -7,6 +7,7 @@
 | [`src/frame.ts`](src/frame.ts) | **8 字节帧头**编解码（`flags:zstd | len:u24 | ts:u32`）、半包处理、`oneWayDelayMs()`（有符号差值处理 49.7 天回绕 + 异常时钟 clamp） |
 | [`src/rpc.ts`](src/rpc.ts) | **RPC 三函数**：`callEntity` / `callGroup` / `register`，信封装配、`callback_id` 配对、超时、未知方法丢弃+计数 |
 | [`src/actor.ts`](src/actor.ts) | **每实体串行队列**：`post` / `call` / `fence` / `close`。同一实体严格串行，`fence()` 是顶号/迁移的切割点（见 [`SPEC.md`](SPEC.md)「执行模型」） |
+| [`src/timers.ts`](src/timers.ts) | **定时器**：`after` / `every` / `daily` / `weekly`；带 `scope` 的回调进实体 Actor 队列（buff、刷新），世界级触发直接执行；按 IANA 时区算日历 |
 
 ## 跑
 
@@ -14,7 +15,7 @@
 cd schema && ./check.sh    # 先出 codegen（生成到 core/src/gen/，已 gitignore）
 cd ../core
 npm install                # 首次
-npm test                   # vitest：93 条（+4 条需真 PG/Redis 的集成用例，默认跳过）
+npm test                   # vitest（+4 条需真 PG/Redis 的集成用例，默认跳过）
 npm run typecheck          # tsc --noEmit
 npm run e2e                # 全链路：先 cd ../gate && go build -o ../core/scripts/gate-e2e.exe ./cmd/gate
 ```
@@ -53,6 +54,21 @@ rpc.register('entity.attack', AttackRequestSchema, AttackResultSchema,
 - Actor：同一实体的调用严格串行（第一个在等外部事件时第二个不开始）、job 抛错不影响后续、
   并发恰好一次、`fence()` 只覆盖调用那一刻已入队的调用、`close()` 丢弃排队中的并把等待方 reject
 - 实体销毁：排队中的调用被丢弃（不回包），之后到达的调用计入 `stats.closed`
+
+## 定时器（`src/timers.ts`）
+
+```ts
+server.timers.daily(5, 0, 0, () => world.resetDaily());            // 世界级：每天 05:00（配置时区）
+server.timers.every(1000, () => scene.tick(), { scope: scene });   // 实体级：进该实体的 Actor 队列
+const h = server.timers.after(30_000, () => buff.expire(), { scope: player });
+h.cancel();
+```
+
+- 带 `scope` 的回调**不直接执行**，而是 `entity.post()` 进该实体的串行队列——与客户端请求不交错；
+  实体销毁时 `cancelScope` 自动撤销。
+- 到期时间精确计算（最小堆），`poll()` 只决定"哪些现在跑"；`every` 迟到只补一次，跳过数进 `stats.skipped`。
+- `daily` / `weekly` 按 IANA 时区算（配置 `timers.timeZone`，多节点必须一致）。
+- 全局实体：`server.ensureEntity(id, type)`——固定 id、没有连接、可 `attachDocument` 存档。
 
 ## 入口服务（`src/enter_service.ts`）
 
@@ -118,6 +134,32 @@ createLogicServer({ gates, nodeId, workQueue, services: [new SceneService()] });
 
 durable 名由 `Service` 决定（`svc_{name}`，不能带点），同一 service 的多个节点共用它才是队列组。
 
+## 端到端样板（`src/demo_enter.ts`）
+
+`DemoEnterService` + `SceneService` 把上面两节串成一条能跑的链路（e2e ⑨ 用真 gate 验收）：
+
+```ts
+// 入口与 scene 同进程（单进程样板）；多进程只是拆成不同 nodeId
+const server = createLogicServer({
+  gates, nodeId, workQueue, serviceState,
+  enterService: new DemoEnterService({ nodeId }),  // 认证 + 扇出到 scene
+  services: [new SceneService()],                  // 收到就 createPlayer
+  onPlayerCreate: (p) => attachDemoMethods(p),     // 两条登录路径共用
+});
+// 内存队列没有服务端推送：单节点进程用泵驱动（JetStream 不需要）
+const stopPump = startMemoryWorkQueuePump(queue, 20);
+```
+
+跑法：`main.ts` 的配置里 `"demo": { "mode": "enter" }`，并让 gate 配
+`"client": { "enter_service": "<nodeId>" }`——登录就会走认证 + 扇出，而不是 `onLogin`。
+`demo.mode=single` 保留原来的单实体路径。e2e 两段都跑：A 单实体（①~⑧）、B 多 service（⑨）。
+
+**可运行样例**：`npm run sample:enter` 起**真 gate + 逻辑进程（demo.mode=enter）+ 客户端 SDK**，
+完整打印"连接 → gate(enter_service) → DemoEnterService → svc.scene → SceneService →
+createPlayerEntity → 客户端收到 entityCreate 并创建 Player → 调用闭环"。客户端代码在
+[`../client/examples/enter-service.ts`](../client/examples/enter-service.ts)，编排脚本在
+[`scripts/sample-enter.ts`](scripts/sample-enter.ts)。
+
 ## 存储（`src/storage/`）
 
 形状取自 go-zero 的 `sqlc.CachedConn` + `cache.cacheNode`，按本项目改成**文档粒度 + 写穿 + TTL 淘汰**：
@@ -157,10 +199,10 @@ PG_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres REDIS_URL=redis://12
 
 ## 还没做的
 
-- 接真传输（WebSocket / 裸 TCP）：现在只有 `Transport` 接口 + 内存实现
 - 压缩（帧头 `flags` 的 zstd 位还没接）
 - 权限：`CallEntity` 的 `entity_id` 鉴权在逻辑层，这里只转发
-- 与 `gate` 的实现联动：gate 的 Go 侧帧头还没写
+- 跨服实体调用（`entity_{id}_logic_mq`）与实体所有权表
+- 多 service 的跨节点顶号/重连扇出（service 侧 `createPlayer` 还没 claim 会话目录，见 SPEC）
 
 ## 逻辑服 API（entity / group / global）
 
@@ -228,6 +270,6 @@ player.rebind(newConnId, gateName);
 回包→`{RESPONSE, 原 callback_id}`（gate 侧透传）；`group.rpcNotify`→`gate.forwardHubCallGroup`；
 `global.rpcNotify`→`gate.forwardHubCallGlobal`。零新增 proto。
 
-已知缺口：clientUplink 透传不带 conn_id（logout 只给 reason）；断线重连（gate.clientReconnect）未处理；
-跨服 entity 调用（NATS entity_{id}_logic_mq）留待实体所有权表；持久化（所以跨节点顶号只能"退役 + 重建"，
-内存状态不跟着走）。
+已知缺口：clientUplink 透传不带 conn_id（logout 只给 reason）；多 service 部署下 service 侧
+`createPlayer` 未 claim 会话目录（单进程/单 gate 不受影响）；跨服 entity 调用与实体所有权表；
+观测（`/health` / `/metrics`）与 GM 面。

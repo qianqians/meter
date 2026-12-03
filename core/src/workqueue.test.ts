@@ -1,7 +1,7 @@
 // 至少一次投递的契约：成功才删、失败留着重投、msgId 去重、stop 后不再消费。
 
-import { describe, expect, it } from 'vitest';
-import { createMemoryWorkQueue } from './workqueue';
+import { describe, expect, it, vi } from 'vitest';
+import { createMemoryWorkQueue, startMemoryWorkQueuePump } from './workqueue';
 
 const enc = (s: string) => new TextEncoder().encode(s);
 const dec = (b: Uint8Array) => new TextDecoder().decode(b);
@@ -94,5 +94,26 @@ describe('WorkQueue（内存，语义同 JetStream）', () => {
     q.consume('s', 'd', async () => {});
     await q.deliver();
     expect(q.pendingMsgIds()).toEqual([]);
+  });
+});
+
+describe('内存队列投递泵（单节点进程用）', () => {
+  it('自动投递；stop 后不再投，未 ack 的消息留在队列里', async () => {
+    const q = createMemoryWorkQueue();
+    const seen: string[] = [];
+    q.consume('svc.scene', 'n1', async (body) => {
+      seen.push(dec(body));
+    });
+
+    await q.publish('svc.scene', enc('u1'));
+    const stop = startMemoryWorkQueuePump(q, 5);
+    await vi.waitFor(() => expect(seen).toEqual(['u1']), { timeout: 1000, interval: 5 });
+
+    stop();
+    await q.publish('svc.scene', enc('u2'));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(seen).toEqual(['u1']);
+    expect(q.pending()).toBe(1);
+    await q.close();
   });
 });

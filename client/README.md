@@ -39,6 +39,39 @@ const rsp = await client.callEntity(login.entityId, 'entity.attack',
   AttackSchema.toBinary(attackReq), AttackResultSchema);
 ```
 
+## 可运行样例：连接 → 服务器通知创建 Player
+
+[`examples/enter-service.ts`](examples/enter-service.ts) 是完整客户端样例（Node 可直接跑；
+Cocos 里把 `nodeTransport` 换成自己的 WebSocket 适配，其余不变）：
+
+- `entityCreate` 事件 = **服务器下的 `hub.createPlayerEntity`**：此时才创建本地 `Player`
+  （`id` / `type` / `view.content`）；
+- `LoginResult` 在实体视图**之后**到达（服务端先发实体、gate 再回登录结果）；
+- 建完本地对象后调一次 `entity.attack`，验证"实体真的活着"。
+
+```ts
+class Player {
+  constructor(readonly view: EntityView) {}
+  get id() { return this.view.entityId; }
+}
+client.on('entityCreate', (view) => { player = new Player(view); });
+const login = await client.connect();   // 此时 player 已经存在
+```
+
+跑法（会起真 gate + 逻辑进程 + 这个客户端）：
+
+```bash
+cd core && npm run sample:enter
+```
+
+输出关键三行：
+
+```
+[client] 收到 createPlayer：id=e-u-sample-token type=player view=26B（e-u-sample-token/player）
+[client] 本地 Player 已创建（view.content 交给渲染层）
+[client] 登录结果：user=u-sample-token entity=e-u-sample-token resume_token=104B
+```
+
 ## 命令
 
 ```bash

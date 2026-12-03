@@ -26,6 +26,9 @@ import { RefreshEntitySchema } from './gen/client_pb';
 import { HubSessionReplacedSchema } from './gen/logic_logic_pb';
 import { ErrorCodeSchema } from './gen/common_pb';
 import { createLogicServer, type Transport } from './server';
+import { createMemoryServiceState } from './service_state';
+import { createMemoryWorkQueue } from './workqueue';
+import { DemoEnterService, SceneService } from './demo_enter';
 import { envelopeBytes } from './entity';
 import type { Document, DocumentStore, StorageStats } from './storage/types';
 
@@ -923,5 +926,157 @@ describe('跨节点顶号（会话目录 + 节点总线）', () => {
       }))));
     await new Promise((r) => setTimeout(r, 0));
     expect(a.reasons).toEqual(['replaced']);
+  });
+});
+
+describe('定时器接进逻辑服', () => {
+  it('实体级定时器与客户端请求在同一队列里串行（不交错）', async () => {
+    const { g, server, login } = setup();
+    login('c1');
+    await g.waitIdle();
+    const player = server.entityOf('e1')!;
+    const order: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+
+    player.register('entity.slow', RefreshEntitySchema, RefreshEntitySchema, async () => {
+      order.push('req:start');
+      await gate;
+      order.push('req:end');
+      return create(RefreshEntitySchema, { entityId: 'e1' });
+    });
+
+    // 客户端请求先把队列占住（handler 在等外部事件）
+    g.push({ msgType: MsgType.MSG_REQUEST, method: 'gate.clientRequest', callbackId: 1, body:
+      toBinary(ClientRequestHubSchema, create(ClientRequestHubSchema, {
+        connId: 'c1', entityId: 'e1', method: 'entity.slow', content: new Uint8Array(0),
+      })) });
+    await g.waitIdle();
+    expect(order).toEqual(['req:start']);
+
+    // 定时器到期：只入队，不插队执行
+    server.timers.after(0, () => order.push('timer'), { scope: player });
+    expect(server.timers.poll(Date.now())).toBe(1);
+    expect(order).toEqual(['req:start']);
+
+    release();
+    await player.fence(); // 慢请求跑完 + 定时器 job 跑完
+    expect(order).toEqual(['req:start', 'req:end', 'timer']);
+  });
+
+  it('实体销毁：挂在该实体上的定时器一并取消（不会再触发）', async () => {
+    const { g, server, login } = setup();
+    login('c1');
+    await g.waitIdle();
+    const player = server.entityOf('e1')!;
+
+    let n = 0;
+    server.timers.every(1000, () => n++, { scope: player });
+    expect(server.timers.size).toBe(1);
+
+    server.destroyEntity('e1');
+    expect(server.timers.size).toBe(0);
+    expect(server.timers.poll(Date.now() + 10_000)).toBe(0);
+    expect(n).toBe(0);
+  });
+
+  it('ensureEntity：固定 id 的全局实体（没有连接），停机停时钟', async () => {
+    const { server } = setup();
+    const world = server.ensureEntity('world', 'world');
+    expect(server.ensureEntity('world', 'world')).toBe(world); // 取或建：不会建第二个
+    expect(world.isPlayer).toBe(false);
+
+    server.timers.every(1000, () => {});
+    expect(server.timers.size).toBe(1);
+    await server.shutdown();
+    expect(server.timers.running).toBe(false);
+    expect(server.timers.size).toBe(0);
+    expect(server.timers.poll(Date.now() + 10_000)).toBe(0);
+  });
+});
+
+describe('EnterService → Service 端到端（离线，内存队列）', () => {
+  it('登录扇出 → scene 建实体 → createPlayerEntity → 调用闭环', async () => {
+    const g = fakeGate();
+    const queue = createMemoryWorkQueue();
+    const state = createMemoryServiceState();
+    const server = createLogicServer({
+      gates: [{ name: 'g1', transport: g.logicSide }], nodeId: 'n1',
+      workQueue: queue,
+      serviceState: state,
+      enterService: new DemoEnterService({ nodeId: 'n1' }),
+      services: [new SceneService()],
+      onPlayerCreate: (p) => {
+        p.register('entity.attack', RefreshEntitySchema, RefreshEntitySchema, (req) =>
+          create(RefreshEntitySchema, { entityId: `hit-${req.entityId}`, entityType: req.entityType }));
+      },
+    });
+
+    g.push({ msgType: MsgType.MSG_REQUEST, method: 'gate.clientLogin', callbackId: 5, body:
+      toBinary(GateForwardClientRequestServiceSchema, create(GateForwardClientRequestServiceSchema, {
+        serviceName: 'auth', gateName: 'g1', connId: 'c1', content: loginBytes('tk'),
+      })) });
+    await g.waitIdle();
+
+    // 入口节点只认证 + 扇出：实体还没建，消息在 svc.scene 队列里等投递
+    expect(server.entityOf('e-u-tk')).toBeUndefined();
+    expect(queue.pending('svc.scene')).toBe(1);
+    expect(server.stats.enterFannedOut).toBe(1);
+    expect(server.stats.logins).toBe(0); // 实体还没建：logins 不提前记
+
+    // 投递（生产由 JetStream 推 / 单节点由 pump 驱动）→ SceneService 建实体并通知 gate
+    expect(await queue.deliver()).toBe(0);
+    await g.waitIdle();
+    expect(server.stats.logins).toBe(1);
+
+    const created = g.down.find(({ env }) => env.method === 'hub.createPlayerEntity');
+    expect(created).toBeDefined();
+    const body = fromBinary(HubCreatePlayerEntitySchema, created!.env.body);
+    expect(body.connId).toBe('c1');
+    expect(body.userId).toBe('u-tk');
+    expect(body.entityId).toBe('e-u-tk');
+    expect(server.entityOf('e-u-tk')).toBeDefined();
+
+    // 在线表：svc:{userId} 记录了 scene 在哪个节点
+    const svcMap = await state.load('u-tk');
+    expect(svcMap.scene?.node).toBe('n1');
+
+    // 客户端调用闭环（实体方法在 onPlayerCreate 里挂）
+    g.push({ msgType: MsgType.MSG_REQUEST, method: 'gate.clientRequest', callbackId: 9, body:
+      toBinary(ClientRequestHubSchema, create(ClientRequestHubSchema, {
+        connId: 'c1', entityId: 'e-u-tk', method: 'entity.attack',
+        content: toBinary(RefreshEntitySchema, create(RefreshEntitySchema, { entityId: 'm1', entityType: 'monster' })),
+      })) });
+    await g.waitIdle();
+
+    const rspEnv = g.down.find(({ env }) => env.method === 'gate.forwardHubCallClient' && env.msgType === MsgType.MSG_RESPONSE);
+    expect(rspEnv).toBeDefined();
+    const fwd = fromBinary(GateForwardHubCallClientSchema, rspEnv!.env.body);
+    if (fwd.content.length === 0) throw new Error('回包内容为空');
+    expect(fromBinary(RefreshEntitySchema, fwd.content).entityId).toBe('hit-m1');
+  });
+
+  it('入口节点认证失败：不扇出、踢线（NOT_AUTHED），队列里没有消息', async () => {
+    const g = fakeGate();
+    const queue = createMemoryWorkQueue();
+    const server = createLogicServer({
+      gates: [{ name: 'g1', transport: g.logicSide }], nodeId: 'n1',
+      workQueue: queue, serviceState: createMemoryServiceState(),
+      enterService: new DemoEnterService({ nodeId: 'n1' }),
+      services: [new SceneService()],
+    });
+
+    g.push({ msgType: MsgType.MSG_REQUEST, method: 'gate.clientLogin', body:
+      toBinary(GateForwardClientRequestServiceSchema, create(GateForwardClientRequestServiceSchema, {
+        serviceName: 'auth', gateName: 'g1', connId: 'c1', content: loginBytes(''),
+      })) });
+    await g.waitIdle();
+
+    expect(queue.pending()).toBe(0);
+    expect(server.stats.loginRejected).toBe(1);
+    const kick = g.down.find(({ env }) => env.method === 'hub.kickOffClient');
+    expect(kick).toBeDefined();
+    const kb = fromBinary(HubKickOffClientSchema, kick!.env.body);
+    expect(kb.error?.code).toBe(3); // NOT_AUTHED
   });
 });

@@ -129,6 +129,29 @@ export function createMemoryWorkQueue(): MemoryWorkQueue {
   return queue;
 }
 
+/**
+ * 单节点本地队列的**投递泵**。
+ *
+ * 内存实现没有服务端自动投递（`deliver()` 由调用方驱动，测试因此能精确控制"什么时候重投"）。
+ * 真实进程里得有东西把 `publish` 的消息交给 `consume`——就是它。JetStream 实现不需要，
+ * 它自己会推。返回停止函数。
+ *
+ * 丢给 `deliver()` 的异常不打断泵：单条消息处理失败会被留在队列里等下一轮（与 JetStream 的
+ * ack_wait 重投同语义），泵本身挂掉才是事故。
+ */
+export function startMemoryWorkQueuePump(queue: MemoryWorkQueue, intervalMs = 50): () => void {
+  if (!Number.isFinite(intervalMs) || intervalMs <= 0) {
+    throw new RangeError(`pump 间隔必须大于 0: ${intervalMs}`);
+  }
+  const timer = setInterval(() => {
+    void queue.deliver().catch((err: unknown) => {
+      console.error?.('[workqueue] 内存队列投递失败:', err);
+    });
+  }, intervalMs);
+  (timer as unknown as { unref?: () => void }).unref?.();
+  return () => clearInterval(timer);
+}
+
 // ---------------- JetStream 实现（生产） ----------------
 
 export interface JetStreamQueueOptions {

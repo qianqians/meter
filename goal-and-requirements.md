@@ -38,22 +38,27 @@ TCP（内网）/ 对外 WebSocket（客户端走 WSS 接入）。
 - **框架协议**（`schema/`）：7 个 proto / 49 条消息，只描述消息、不描述方法；双端 codegen（Go 与 TS）
   + 11 条结构断言。见 [schema 模块](schema/SPEC.md)，线上形状由 [协议契约](docs/protocol-map.md) 决定。
 - **逻辑层运行时**（`core/`）：8 字节帧头、RPC 三函数、每实体串行队列（Actor）+ `fence()` 切割点、
-  实体 / 组 / global 逻辑服、多 gate 链路与跨 gate 寻址、**顶号**（同节点复用旧实体 / 跨节点通知退役）、
-  主动连入 gate 的 TCP 链路、NATS 旁路封装；143 条 vitest（含 4 条需要真 PG/Redis、默认跳过）
-  + 一条真 gate 的全链路 e2e。见 [core 模块](core/SPEC.md)。
+  实体 / 组 / global 逻辑服、多 gate 链路与跨 gate 寻址、**顶号**（同节点复用 / 跨节点 handoff 接管）、
+  主动连入 gate 的 TCP 链路、NATS 旁路封装、**定时器**（tick / 每日 / 每周，实体级回调进 Actor 队列）、
+  **全局实体**（`ensureEntity`）；171 条 vitest（含 4 条需要真 PG/Redis、默认跳过）
+  + 两段真 gate 全链路 e2e（单实体 / 多 service）。见 [core 模块](core/SPEC.md)。
 - **接入层**（`gate/`）：对外 WebSocket 与对内 TCP 两个监听端口、帧头切分、握手（`NotifyConnID` /
   `logic.hello.ack`）、登录回包与心跳、`conn ⇄ entity` 会话表、客户端 ⇄ 逻辑层双向路由（含组播去重与
   广播）、**跨 gate 会话目录**（Redis，可按需开启）、JSON 配置（可导出带注释的默认值）、consul 注册与
   TTL 状态上报；63 条 Go 测试 + 零依赖冒烟脚本。见 [gate 模块](gate/SPEC.md)。
 - **端到端已通**：WS 客户端 → gate → TS 逻辑服 → 回包 / 广播。
-- **多 service 扇出的基础件**（`core/src/enter_service.ts` / `workqueue.ts` / `service_state.ts` + gate 的
-  `client.enter_service`）：`EnterService` 基类（子类实现 `login()` / `enterService()`，基类实现
-  `requestService()`）、`Service` 接收端基类（**每个 service 一条自己的队列**，处理成功才 ack）、
-  至少一次投递（JetStream + 内存两套实现）、`svc:{userId}` 多 service 在线表、登录投给指定 EnterService
-  节点、gate 支持一条连接多个实体。
+- **多 service 扇出（EnterService → Service）**：`core/src/enter_service.ts` / `service.ts` / `workqueue.ts` /
+  `service_state.ts` + gate 的 `client.enter_service`：入口只做认证 + 编排，`Service` 每实例一条自己的队列
+  （处理成功才 ack）、至少一次投递（JetStream + 内存）、`svc:{userId}` 在线表、gate 一条连接多实体。
+  **端到端样板已接**：`demo_enter.ts`（`DemoEnterService` + `SceneService`）+ `main.ts` 的
+  `demo.mode=enter` + e2e ⑨（真 gate 路由到入口节点 → 扇出 → scene 建实体 → LoginResult → 调用闭环），
+  外加可运行样例 `npm run sample:enter`（真 gate + 逻辑进程 + 客户端 SDK，客户端收到 `entityCreate`
+  时创建本地 `Player`）。
+  多进程部署只是拆 nodeId + 换 JetStream/Redis；跨节点顶号/重连的扇出仍待补。
 - **存储模块**（`core/src/storage/`）：`Document<T>`（整份 JSON）+ PostgreSQL `jsonb` + 版本 CAS
   （`STORAGE_CONFLICT`）+ Redis 缓存（读穿透、TTL 淘汰、`failFast`）+ 写穿双写与两个周期写盘间隔。
-  形状参考 go-zero 的 `sqlc`/`cache`。见 [core 模块](core/SPEC.md)「存储」。**还没接进玩家生命周期。**
+  形状参考 go-zero 的 `sqlc`/`cache`。见 [core 模块](core/SPEC.md)「存储」。**已接玩家生命周期**
+  （登录 load / 退役与停机 save / 周期写盘），真 PG/Redis 链路待环境验证。
 - **可复现的实测**（`spikes/`）：tick 成本、序列化格式对照、RPC 类型安全等六组脚本。见
   [spikes](spikes/SPEC.md)。
 

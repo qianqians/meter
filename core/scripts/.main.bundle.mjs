@@ -26,9 +26,15 @@ function stripComments(value) {
 }
 function defaultConfig() {
   return {
+    demo: { mode: "single" },
     node: { id: "" },
     gates: [],
     session: { graceMs: 3e4 },
+    timers: {
+      enabled: true,
+      tickMs: 100,
+      timeZone: ""
+    },
     workQueue: {
       enabled: false,
       url: "nats://127.0.0.1:4222",
@@ -50,6 +56,9 @@ function defaultConfig() {
   };
 }
 function validateConfig(cfg) {
+  if (cfg.demo.mode !== "single" && cfg.demo.mode !== "enter") {
+    throw new Error(`demo.mode \u53EA\u80FD\u662F single \u6216 enter: ${String(cfg.demo.mode)}`);
+  }
   if (cfg.gates.length === 0) {
     throw new Error("gates \u81F3\u5C11\u8981\u6709\u4E00\u53F0\uFF08\u903B\u8F91\u5C42\u4E3B\u52A8\u8FDE\u5165 gate\uFF0C\u6CA1\u6709 gate \u7684\u903B\u8F91\u8282\u70B9\u65E0\u4E8B\u53EF\u505A\uFF09");
   }
@@ -59,6 +68,16 @@ function validateConfig(cfg) {
   }
   if (cfg.session.graceMs < 0) {
     throw new Error("session.graceMs \u4E0D\u80FD\u4E3A\u8D1F");
+  }
+  if (!Number.isInteger(cfg.timers.tickMs) || cfg.timers.tickMs <= 0 || cfg.timers.tickMs > 6e4) {
+    throw new Error(`timers.tickMs \u8D8A\u754C: ${cfg.timers.tickMs}\uFF08\u5E94\u5728 1..60000\uFF09`);
+  }
+  if (cfg.timers.timeZone) {
+    try {
+      new Intl.DateTimeFormat("en-US", { timeZone: cfg.timers.timeZone });
+    } catch {
+      throw new Error(`timers.timeZone \u4E0D\u662F\u5408\u6CD5 IANA \u65F6\u533A: ${cfg.timers.timeZone}`);
+    }
   }
   if (cfg.workQueue.enabled) {
     if (!cfg.workQueue.url) throw new Error("workQueue.enabled=true \u4F46 url \u4E3A\u7A7A");
@@ -99,10 +118,22 @@ async function loadConfig(path) {
 function dumpConfig(cfg) {
   const withComments = {
     "//": "\u903B\u8F91\u5C42\u914D\u7F6E\u3002\u952E\u540D\u4EE5 // \u5F00\u5934\u7684\u662F\u6CE8\u91CA\uFF1B\u8DD1 `npm run main -- -dump-config` \u770B\u5F53\u524D\u751F\u6548\u503C\u3002",
+    demo: {
+      "//mode": "single = onLogin \u76F4\u63A5\u5EFA\u5B9E\u4F53\uFF1Benter = EnterService \u8BA4\u8BC1 + \u6247\u51FA\u5230 scene service",
+      mode: cfg.demo.mode
+    },
     node: { "//id": "\u7A7A = node-<pid>\uFF0C\u591A\u8282\u70B9\u5FC5\u987B\u663E\u5F0F\u914D", id: cfg.node.id },
     "//gates": "\u8981\u8FDE\u5165\u7684 gate\uFF08\u903B\u8F91\u5C42\u4E3B\u52A8\u8FDE\uFF0C\u81F3\u5C11\u4E00\u53F0\uFF09",
     gates: cfg.gates,
     session: { "//graceMs": "\u65AD\u7EBF\u5BBD\u9650\u671F\uFF1A\u6389\u7EBF\u540E\u5B9E\u4F53\u4FDD\u7559\u8FD9\u4E48\u4E45\uFF0C\u671F\u95F4\u91CD\u8FDE\u65E0\u611F\u7EED\u73A9\uFF1B0 = \u7ACB\u5373\u9000\u5F79", graceMs: cfg.session.graceMs },
+    timers: {
+      "//enabled": "false = \u4E0D\u542F\u52A8\u8F6E\u8BE2\uFF08\u5B9A\u65F6\u5668\u4ECD\u53EF\u624B\u52A8 poll\uFF1A\u6D4B\u8BD5/\u5D4C\u5165\u5F0F\uFF09",
+      enabled: cfg.timers.enabled,
+      "//tickMs": "\u8F6E\u8BE2\u95F4\u9694\uFF08\u6BEB\u79D2\uFF09\uFF1B\u53EA\u51B3\u5B9A\u7CBE\u5EA6\uFF0C\u5230\u671F\u65F6\u95F4\u672C\u8EAB\u662F\u7CBE\u786E\u7B97\u7684",
+      tickMs: cfg.timers.tickMs,
+      "//timeZone": "IANA \u65F6\u533A\uFF08\u5982 Asia/Shanghai\uFF09\uFF1B\u7A7A = \u8FDB\u7A0B\u672C\u5730\u65F6\u533A\u3002\u591A\u8282\u70B9\u5FC5\u987B\u4E00\u81F4",
+      timeZone: cfg.timers.timeZone
+    },
     workQueue: {
       "//enabled": "false = \u8FDB\u7A0B\u5185\u5185\u5B58\u961F\u5217\uFF08\u5355\u8282\u70B9\u672C\u5730\uFF1B\u91CD\u542F\u4E22\u6D88\u606F\uFF09",
       enabled: cfg.workQueue.enabled,
@@ -347,6 +378,7 @@ var file_logic_logic = /* @__PURE__ */ fileDesc6("ChFsb2dpY19sb2dpYy5wcm90bxICZn
 var HubSessionReplacedSchema = /* @__PURE__ */ messageDesc6(file_logic_logic, 0);
 var HubSessionHandoffSchema = /* @__PURE__ */ messageDesc6(file_logic_logic, 1);
 var HubSessionHandoffResultSchema = /* @__PURE__ */ messageDesc6(file_logic_logic, 2);
+var ClientRequestServiceSchema = /* @__PURE__ */ messageDesc6(file_logic_logic, 3);
 
 // src/entity.ts
 import {
@@ -648,6 +680,15 @@ var Entity = class {
   fence() {
     return this.actor.fence();
   }
+  /**
+   * 把一段工作放进本实体的串行队列（定时器 / 外部事件用）：与客户端调用共用同一条队列，
+   * 所以它读写的状态不会和 handler 交错。返回 false = 队列已关闭（实体销毁）。
+   *
+   * 定时器服务把它当作 `TimerScope`（见 timers.ts）：`scope.post` 就是这个方法。
+   */
+  post(job) {
+    return this.actor.post(job);
+  }
   /** 队列内的真正分派（同一实体串行执行）。 */
   async runDispatch(method, reqBytes, ctx, needsReply, callbackId) {
     const h = this.handlers.get(method);
@@ -881,6 +922,309 @@ var Group = class {
   }
 };
 
+// src/timers.ts
+var DEFAULT_TICK_MS = 100;
+var EntryHeap = class {
+  a = [];
+  get size() {
+    return this.a.length;
+  }
+  peek() {
+    return this.a[0];
+  }
+  push(e) {
+    this.a.push(e);
+    this.siftUp(this.a.length - 1);
+  }
+  pop() {
+    if (this.a.length === 0) return void 0;
+    const top = this.a[0];
+    const last = this.a.pop();
+    if (this.a.length > 0) {
+      this.a[0] = last;
+      this.siftDown(0);
+    }
+    return top;
+  }
+  /** 按 scope 扫描（取消时用）。返回命中的条目。 */
+  all() {
+    return this.a;
+  }
+  clear() {
+    this.a = [];
+  }
+  less(x, y) {
+    return x.due < y.due || x.due === y.due && x.seq < y.seq;
+  }
+  siftUp(i) {
+    while (i > 0) {
+      const parent = i - 1 >> 1;
+      if (!this.less(this.a[i], this.a[parent])) return;
+      [this.a[i], this.a[parent]] = [this.a[parent], this.a[i]];
+      i = parent;
+    }
+  }
+  siftDown(i) {
+    const n = this.a.length;
+    for (; ; ) {
+      const l = i * 2 + 1;
+      const r = l + 1;
+      let smallest = i;
+      if (l < n && this.less(this.a[l], this.a[smallest])) smallest = l;
+      if (r < n && this.less(this.a[r], this.a[smallest])) smallest = r;
+      if (smallest === i) return;
+      [this.a[i], this.a[smallest]] = [this.a[smallest], this.a[i]];
+      i = smallest;
+    }
+  }
+};
+var formatters = /* @__PURE__ */ new Map();
+function formatterFor(timeZone) {
+  let f = formatters.get(timeZone);
+  if (!f) {
+    f = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23"
+    });
+    formatters.set(timeZone, f);
+  }
+  return f;
+}
+function partsOf(ms, fmt) {
+  const out = {};
+  for (const p of fmt.formatToParts(new Date(ms))) {
+    if (p.type === "year" || p.type === "month" || p.type === "day" || p.type === "hour" || p.type === "minute" || p.type === "second") {
+      out[p.type] = Number(p.value);
+    }
+  }
+  return out;
+}
+function zonedToEpoch(year, month, day, hour, minute, second, tz) {
+  const fmt = formatterFor(tz);
+  const want = Date.UTC(year, month - 1, day, hour, minute, second);
+  let ts = want;
+  for (let i = 0; i < 3; i++) {
+    const p = partsOf(ts, fmt);
+    const asUtc = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
+    const diff = want - asUtc;
+    if (diff === 0) break;
+    ts += diff;
+  }
+  return ts;
+}
+function nextDaily(from, spec, tz, graceMs) {
+  const p = partsOf(from, formatterFor(tz));
+  let due = zonedToEpoch(p.year, p.month, p.day, spec.hour, spec.minute, spec.second, tz);
+  if (due + graceMs <= from) {
+    due = zonedToEpoch(p.year, p.month, p.day + 1, spec.hour, spec.minute, spec.second, tz);
+  }
+  return due;
+}
+function nextWeekly(from, spec, tz, graceMs) {
+  const p = partsOf(from, formatterFor(tz));
+  const base = Date.UTC(p.year, p.month - 1, p.day);
+  const cur = new Date(base).getUTCDay();
+  const delta = (spec.weekday - cur + 7) % 7;
+  let due = zonedToEpoch(p.year, p.month, p.day + delta, spec.hour, spec.minute, spec.second, tz);
+  if (due + graceMs <= from) {
+    due = zonedToEpoch(p.year, p.month, p.day + delta + 7, spec.hour, spec.minute, spec.second, tz);
+  }
+  return due;
+}
+function checkInt(name, value, min, max) {
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new RangeError(`${name} \u8D8A\u754C: ${value}\uFF08\u5E94\u5728 ${min}..${max}\uFF09`);
+  }
+}
+function createTimerService(opts = {}) {
+  const nowFn = opts.now ?? Date.now;
+  const timeZone = opts.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  formatterFor(timeZone);
+  const defaultTickMs = opts.tickMs ?? DEFAULT_TICK_MS;
+  const onError = opts.onError ?? ((err, name) => {
+    console.error?.(`[timers] \u5B9A\u65F6\u5668 ${name ?? ""} \u56DE\u8C03\u5931\u8D25:`, err);
+  });
+  const heap = new EntryHeap();
+  const byScope = /* @__PURE__ */ new Map();
+  const stats = { fired: 0, errors: 0, skipped: 0, cancelled: 0 };
+  let live = 0;
+  let seq = 0;
+  let driver;
+  function untrack(e) {
+    const scope = e.opts.scope;
+    if (!scope) return;
+    const set = byScope.get(scope);
+    if (!set) return;
+    set.delete(e);
+    if (set.size === 0) byScope.delete(scope);
+  }
+  function track(e) {
+    const scope = e.opts.scope;
+    if (!scope) return;
+    let set = byScope.get(scope);
+    if (!set) {
+      set = /* @__PURE__ */ new Set();
+      byScope.set(scope, set);
+    }
+    set.add(e);
+  }
+  function cancelEntry(e) {
+    if (e.cancelled) return;
+    e.cancelled = true;
+    untrack(e);
+    if (live > 0) live--;
+    stats.cancelled++;
+  }
+  function report(err, name) {
+    stats.errors++;
+    try {
+      onError(err, name);
+    } catch {
+    }
+  }
+  function fire(e) {
+    stats.fired++;
+    const invoke = () => {
+      try {
+        const r = e.fn();
+        if (typeof r?.then === "function") {
+          void r.catch((err) => report(err, e.opts.name));
+        }
+      } catch (err) {
+        report(err, e.opts.name);
+      }
+    };
+    if (e.opts.scope) {
+      const ok = e.opts.scope.post(invoke);
+      if (!ok) cancelEntry(e);
+      return;
+    }
+    invoke();
+  }
+  function schedule(e) {
+    const handle = {
+      get cancelled() {
+        return e.cancelled;
+      },
+      get due() {
+        return e.due;
+      },
+      cancel() {
+        cancelEntry(e);
+      }
+    };
+    live++;
+    heap.push(e);
+    track(e);
+    return handle;
+  }
+  function add(template, due) {
+    return schedule({ ...template, due, seq: seq++, cancelled: false });
+  }
+  const service = {
+    after(ms, fn, opts2 = {}) {
+      if (!Number.isFinite(ms) || ms < 0) throw new RangeError(`after \u7684\u6BEB\u79D2\u6570\u975E\u6CD5: ${ms}`);
+      return add({ fn, opts: opts2 }, nowFn() + ms);
+    },
+    every(ms, fn, opts2 = {}) {
+      if (!Number.isFinite(ms) || ms <= 0) throw new RangeError(`every \u7684\u95F4\u9694\u5FC5\u987B\u5927\u4E8E 0: ${ms}`);
+      const due = nowFn() + (opts2.immediate ? 0 : ms);
+      return add({ fn, opts: opts2, intervalMs: ms }, due);
+    },
+    daily(hour, minute, second, fn, opts2 = {}) {
+      checkInt("daily.hour", hour, 0, 23);
+      checkInt("daily.minute", minute, 0, 59);
+      checkInt("daily.second", second, 0, 59);
+      const spec = { hour, minute, second };
+      return add({ fn, opts: opts2, daily: spec }, nextDaily(nowFn(), spec, timeZone, 1e3));
+    },
+    weekly(weekday, hour, minute, second, fn, opts2 = {}) {
+      checkInt("weekly.weekday", weekday, 0, 6);
+      checkInt("weekly.hour", hour, 0, 23);
+      checkInt("weekly.minute", minute, 0, 59);
+      checkInt("weekly.second", second, 0, 59);
+      const spec = { weekday, hour, minute, second };
+      return add({ fn, opts: opts2, weekly: spec }, nextWeekly(nowFn(), spec, timeZone, 1e3));
+    },
+    cancelScope(scope) {
+      const set = byScope.get(scope);
+      if (!set) return 0;
+      const entries = [...set];
+      for (const e of entries) cancelEntry(e);
+      return entries.length;
+    },
+    poll(now = nowFn()) {
+      let fired = 0;
+      for (; ; ) {
+        const top = heap.peek();
+        if (!top || top.due > now) break;
+        heap.pop();
+        if (top.cancelled) continue;
+        fire(top);
+        fired++;
+        if (top.cancelled) continue;
+        if (top.intervalMs !== void 0) {
+          let due = top.due + top.intervalMs;
+          if (due <= now) {
+            const missed = Math.floor((now - due) / top.intervalMs) + 1;
+            due += missed * top.intervalMs;
+            stats.skipped += missed;
+          }
+          top.due = due;
+          heap.push(top);
+        } else if (top.daily) {
+          top.due = nextDaily(now, top.daily, timeZone, 0);
+          heap.push(top);
+        } else if (top.weekly) {
+          top.due = nextWeekly(now, top.weekly, timeZone, 0);
+          heap.push(top);
+        } else {
+          untrack(top);
+          if (live > 0) live--;
+        }
+      }
+      return fired;
+    },
+    start(tickMs = defaultTickMs) {
+      if (driver !== void 0) return;
+      if (!Number.isFinite(tickMs) || tickMs <= 0) throw new RangeError(`tickMs \u5FC5\u987B\u5927\u4E8E 0: ${tickMs}`);
+      driver = setInterval(() => {
+        service.poll();
+      }, tickMs);
+      driver.unref?.();
+    },
+    stop() {
+      if (driver !== void 0) {
+        clearInterval(driver);
+        driver = void 0;
+      }
+      for (const e of heap.all()) cancelEntry(e);
+      heap.clear();
+      byScope.clear();
+      live = 0;
+    },
+    get running() {
+      return driver !== void 0;
+    },
+    get size() {
+      return live;
+    },
+    get stats() {
+      return stats;
+    },
+    get timeZone() {
+      return timeZone;
+    }
+  };
+  return service;
+}
+
 // src/server.ts
 function ticketSubject(nodeId) {
   return `hub_${nodeId}_mq`;
@@ -888,9 +1232,6 @@ function ticketSubject(nodeId) {
 function createLogicServer(opts) {
   const { nodeId } = opts;
   const onLogin = opts.onLogin;
-  if (!opts.enterService && !onLogin) {
-    throw new Error("createLogicServer \u9700\u8981 onLogin \u6216 enterService \u4E4B\u4E00");
-  }
   if (opts.enterService) {
     if (!opts.workQueue || !opts.serviceState) {
       throw new Error("enterService \u9700\u8981 workQueue \u4E0E serviceState\uFF08\u57FA\u7C7B\u7528\u5B83\u4EEC\u6295\u9012\u4E0E\u8BB0\u8D26\uFF09");
@@ -901,16 +1242,19 @@ function createLogicServer(opts) {
     if (!opts.workQueue) {
       throw new Error("services \u9700\u8981 workQueue\uFF08\u6BCF\u4E2A service \u5728\u81EA\u5DF1\u7684\u961F\u5217\u4E0A\u6D88\u8D39\uFF09");
     }
+    const host = { nodeId, entityOf, entityOfUser, createPlayer: attachPlayer, kick };
     for (const svc of opts.services) {
-      svc.attach({ nodeId, queue: opts.workQueue });
+      svc.attach({ nodeId, queue: opts.workQueue, host });
     }
   }
   const view = opts.view ?? (() => new Uint8Array(0));
+  const timers = opts.timers ?? createTimerService();
   const entities = /* @__PURE__ */ new Map();
   const byUser = /* @__PURE__ */ new Map();
   const groups = /* @__PURE__ */ new Map();
   const stats = {
     logins: 0,
+    enterFannedOut: 0,
     rebinds: 0,
     loginRejected: 0,
     unknownEntity: 0,
@@ -1038,6 +1382,9 @@ function createLogicServer(opts) {
   function entityOf(id) {
     return entities.get(id);
   }
+  function ensureEntity(id, type) {
+    return entities.get(id) ?? createEntity(id, type);
+  }
   function entityOfUser(userId) {
     return byUser.get(userId);
   }
@@ -1045,6 +1392,7 @@ function createLogicServer(opts) {
     const e = entities.get(id);
     if (!e) return false;
     cancelGrace(id);
+    timers.cancelScope(e);
     for (const g of groups.values()) {
       g.leave(e);
     }
@@ -1108,6 +1456,32 @@ function createLogicServer(opts) {
         content
       }))
     ));
+  }
+  function attachPlayer(input) {
+    const { userId, entityId, entityType, gateName, connId, content } = input;
+    const sameId = entities.get(entityId);
+    if (sameId && sameId.userId === userId) {
+      cancelGrace(entityId);
+      sameId.rebind(connId, gateName);
+      stats.rebinds++;
+      announcePlayer(gateName, connId, userId, sameId.id, sameId.type, content);
+      stats.logins++;
+      return sameId;
+    }
+    const sameUser = byUser.get(userId);
+    if (sameUser && sameUser.id !== entityId) {
+      destroyEntity(sameUser.id, "replaced");
+    }
+    if (sameId && sameId.userId !== userId) {
+      destroyEntity(sameId.id, "replaced");
+    }
+    const player = new Entity(entityId, entityType, down, { connId, gateName, userId });
+    entities.set(entityId, player);
+    byUser.set(userId, player);
+    opts.onPlayerCreate?.(player);
+    announcePlayer(gateName, connId, userId, entityId, entityType, content);
+    stats.logins++;
+    return player;
   }
   function createGroup(id) {
     const existing = groups.get(id);
@@ -1209,7 +1583,12 @@ function createLogicServer(opts) {
             kick(fwd.connId, gateName, ERR.UNKNOWN, e instanceof Error ? e.message : String(e));
             return;
           }
-          stats.logins++;
+          stats.enterFannedOut++;
+          return;
+        }
+        if (!onLogin) {
+          stats.loginRejected++;
+          kick(fwd.connId, gateName, ERR.NOT_FOUND, "\u672C\u8282\u70B9\u4E0D\u662F\u5165\u53E3\u670D\u52A1\uFF0C\u767B\u5F55\u8BF7\u6295\u7ED9 EnterService");
           return;
         }
         const decision = onLogin(login, { connId: fwd.connId, gateName });
@@ -1258,32 +1637,14 @@ function createLogicServer(opts) {
             }))
           ));
         }
-        const sameId = entities.get(decision.entityId);
-        if (sameId && sameId.userId === decision.userId) {
-          cancelGrace(decision.entityId);
-          sameId.rebind(fwd.connId, gateName);
-          stats.rebinds++;
-          announcePlayer(gateName, fwd.connId, decision.userId, sameId.id, sameId.type, decision.content);
-          stats.logins++;
-          return;
-        }
-        const sameUser = byUser.get(decision.userId);
-        if (sameUser && sameUser.id !== decision.entityId) {
-          destroyEntity(sameUser.id, "replaced");
-        }
-        if (sameId && sameId.userId !== decision.userId) {
-          destroyEntity(sameId.id, "replaced");
-        }
-        const player = new Entity(decision.entityId, decision.entityType, down, {
-          connId: fwd.connId,
+        attachPlayer({
+          userId: decision.userId,
+          entityId: decision.entityId,
+          entityType: decision.entityType,
           gateName,
-          userId: decision.userId
+          connId: fwd.connId,
+          content: decision.content
         });
-        entities.set(decision.entityId, player);
-        byUser.set(decision.userId, player);
-        opts.onPlayerCreate?.(player);
-        announcePlayer(gateName, fwd.connId, decision.userId, decision.entityId, decision.entityType, decision.content);
-        stats.logins++;
         return;
       }
       case "gate.clientRequest": {
@@ -1477,7 +1838,9 @@ function createLogicServer(opts) {
   return {
     nodeId,
     stats,
+    timers,
     createEntity,
+    ensureEntity,
     entityOf,
     entityOfUser,
     destroyEntity,
@@ -1497,6 +1860,7 @@ function createLogicServer(opts) {
     shutdown: async () => {
       if (shuttingDown) return;
       shuttingDown = true;
+      timers.stop();
       for (const id of [...graceTimers.keys()]) cancelGrace(id);
       for (const p of nodePending.values()) {
         clearTimeout(p.timer);
@@ -1900,6 +2264,18 @@ function createMemoryWorkQueue() {
   };
   return queue;
 }
+function startMemoryWorkQueuePump(queue, intervalMs = 50) {
+  if (!Number.isFinite(intervalMs) || intervalMs <= 0) {
+    throw new RangeError(`pump \u95F4\u9694\u5FC5\u987B\u5927\u4E8E 0: ${intervalMs}`);
+  }
+  const timer = setInterval(() => {
+    void queue.deliver().catch((err) => {
+      console.error?.("[workqueue] \u5185\u5B58\u961F\u5217\u6295\u9012\u5931\u8D25:", err);
+    });
+  }, intervalMs);
+  timer.unref?.();
+  return () => clearInterval(timer);
+}
 async function createJetStreamWorkQueue(nc, opts) {
   const js = nc.jetstream();
   const jsm = await nc.jetstreamManager();
@@ -1961,6 +2337,228 @@ async function createJetStreamWorkQueue(nc, opts) {
   };
 }
 
+// src/service_state.ts
+var DEFAULT_PREFIX = "svc:";
+var DEFAULT_TTL_MS = 15 * 6e4;
+function keyOf(prefix, userId) {
+  return `${prefix}${userId}`;
+}
+function parse(raw) {
+  if (raw === null) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return {};
+    const out = {};
+    for (const [service, entry] of Object.entries(parsed)) {
+      if (typeof entry !== "object" || entry === null) continue;
+      const e = entry;
+      if (typeof e.node !== "string" || e.node === "") continue;
+      out[service] = {
+        node: e.node,
+        ...typeof e.seq === "number" ? { seq: e.seq } : {},
+        ...typeof e.gate === "string" ? { gate: e.gate } : {},
+        ...typeof e.conn === "string" ? { conn: e.conn } : {},
+        ...typeof e.entity === "string" ? { entity: e.entity } : {}
+      };
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+function cloneMap(m) {
+  return Object.fromEntries(Object.entries(m).map(([k, v]) => [k, { ...v }]));
+}
+function createMemoryServiceState() {
+  const maps = /* @__PURE__ */ new Map();
+  return {
+    async load(userId) {
+      return cloneMap(maps.get(userId) ?? {});
+    },
+    async save(userId, entries) {
+      maps.set(userId, cloneMap(entries));
+    },
+    async remove(userId) {
+      maps.delete(userId);
+    }
+  };
+}
+function createRedisServiceState(cache, opts = {}) {
+  const prefix = opts.keyPrefix ?? DEFAULT_PREFIX;
+  const ttlMs = opts.ttlMs ?? DEFAULT_TTL_MS;
+  return {
+    async load(userId) {
+      return parse(await cache.get(keyOf(prefix, userId)));
+    },
+    async save(userId, entries, saveOpts) {
+      const ttl = saveOpts?.ttlMs ?? ttlMs;
+      await cache.set(keyOf(prefix, userId), JSON.stringify(entries), { PX: ttl });
+    },
+    async remove(userId) {
+      await cache.del(keyOf(prefix, userId));
+    }
+  };
+}
+
+// src/demo_enter.ts
+import { create as create7, fromBinary as fromBinary5, toBinary as toBinary6 } from "@bufbuild/protobuf";
+
+// src/enter_service.ts
+import { create as create6, toBinary as toBinary5 } from "@bufbuild/protobuf";
+var EnterService = class {
+  constructor(targets = []) {
+    this.targets = targets;
+  }
+  runtime;
+  /** 每个玩家最近一次占位用的序号（只增；接管的幂等键会带它）。 */
+  lastSeq = /* @__PURE__ */ new Map();
+  /**
+   * **基类实现**：把一条 `ClientRequestService` 投给它的 service（至少一次）。
+   *
+   * - 幂等键 `{user}:{service}:{conn}`：同一次登录重复投不会让接收方处理两次；
+   * - 目标 service 必须在构造时给的 `targets` 里（缺失 = 配置错了，直接抛，别静默丢）；
+   * - 投出去**之后**才记在线表：没投出去就不该声称"这个人在这个 service 上有对象"。
+   */
+  async requestService(req) {
+    const rt = this.runtime;
+    if (!rt) {
+      throw new Error("EnterService \u8FD8\u6CA1\u6302\u5230\u903B\u8F91\u670D\u4E0A\uFF08createLogicServer \u5FD8\u4E86\u4F20 enterService\uFF1F\uFF09");
+    }
+    const target = this.targets.find((t) => t.name === req.service);
+    if (!target) {
+      throw new Error(`EnterService \u4E0D\u8BA4\u8BC6 service "${req.service}"\uFF08\u8BF7\u5199\u8FDB targets \u914D\u7F6E\uFF09`);
+    }
+    const subject = target.subject ?? `svc.${req.service}`;
+    const msgId = `${req.userId}:${req.service}:${req.connId}`;
+    await rt.queue.publish(subject, toBinary5(ClientRequestServiceSchema, create6(ClientRequestServiceSchema, {
+      service: req.service,
+      gate: req.gate,
+      connId: req.connId,
+      userId: req.userId,
+      content: req.content
+    })), { msgId });
+    const map = await rt.state.load(req.userId);
+    const seq = (this.lastSeq.get(req.userId) ?? 0) + 1;
+    this.lastSeq.set(req.userId, seq);
+    map[req.service] = { node: target.node, seq, gate: req.gate, conn: req.connId };
+    await rt.state.save(req.userId, map);
+  }
+  /** 上次登录时这个玩家在哪些 service 有对象（子类编排时用）。 */
+  async previousServices(userId) {
+    if (!this.runtime) throw new Error("EnterService \u8FD8\u6CA1\u6302\u5230\u903B\u8F91\u670D\u4E0A");
+    return this.runtime.state.load(userId);
+  }
+  /** 玩家彻底离线时清掉在线表（子类在业务判定"不再回来"时调）。 */
+  async forget(userId) {
+    if (!this.runtime) throw new Error("EnterService \u8FD8\u6CA1\u6302\u5230\u903B\u8F91\u670D\u4E0A");
+    this.lastSeq.delete(userId);
+    await this.runtime.state.remove(userId);
+  }
+  /** 框架用：挂上运行时。只能挂一次。 */
+  attach(runtime) {
+    if (this.runtime) throw new Error("EnterService \u5DF2\u7ECF\u6302\u8FC7\u4E86");
+    this.runtime = runtime;
+  }
+};
+
+// src/service.ts
+import { fromBinary as fromBinary4 } from "@bufbuild/protobuf";
+var Service = class {
+  constructor(name, opts = {}) {
+    this.name = name;
+    this.opts = opts;
+  }
+  runtime;
+  consumer;
+  /** 基类给子类的能力面（`entityOfUser` / `createPlayer` / `kick`）。 */
+  get host() {
+    if (!this.runtime) throw new Error(`service ${this.name} \u8FD8\u6CA1\u6302\u5230\u903B\u8F91\u670D\u4E0A`);
+    return this.runtime.host;
+  }
+  /** 框架用：挂上运行时并开始消费（只能挂一次）。 */
+  attach(runtime) {
+    if (this.runtime) throw new Error(`service ${this.name} \u5DF2\u7ECF\u6302\u8FC7\u4E86`);
+    this.runtime = runtime;
+    const subject = this.opts.subject ?? `svc.${this.name}`;
+    this.consumer = runtime.queue.consume(subject, this.durable, async (body) => {
+      const req = fromBinary4(ClientRequestServiceSchema, body);
+      await this.onRequestService(req);
+    });
+  }
+  /** 停止消费（未 ack 的消息留在队列里，下次启动接着投）。 */
+  async stop() {
+    await this.consumer?.stop();
+    this.consumer = void 0;
+  }
+  /** 这个 service 消费的 subject（诊断/日志用）。 */
+  get subject() {
+    return this.opts.subject ?? `svc.${this.name}`;
+  }
+  /** durable 名（诊断/日志用；同 service 多节点必须一致）。 */
+  get durable() {
+    return this.opts.durable ?? `svc_${this.name}`;
+  }
+};
+
+// src/demo_enter.ts
+function demoEntityId(userId) {
+  return `e-${userId}`;
+}
+function demoUserId(login) {
+  return login.token ? `u-${login.token}` : null;
+}
+var DemoEnterService = class extends EnterService {
+  constructor(opts) {
+    const services = opts.services ?? ["scene"];
+    const targets = services.map((name) => ({ name, node: opts.nodeId }));
+    super(targets);
+  }
+  /** 认证：登录消息解不开或没有 token → null（gate 会踢线并回 NOT_AUTHED）。 */
+  login(ctx) {
+    let login;
+    try {
+      login = fromBinary5(LoginSchema, ctx.content);
+    } catch {
+      return null;
+    }
+    return demoUserId(login);
+  }
+  /** 编排：当前只有一个场景 service，逐个投出去（每个 service 一条消息）。 */
+  async enterService(userId, ctx) {
+    for (const target of this.targets) {
+      await this.requestService(create7(ClientRequestServiceSchema, {
+        service: target.name,
+        gate: ctx.gateName,
+        connId: ctx.connId,
+        userId,
+        content: ctx.content
+      }));
+    }
+  }
+};
+var SceneService = class extends Service {
+  constructor(opts = {}) {
+    super("scene", opts);
+  }
+  onRequestService(req) {
+    const entityId = demoEntityId(req.userId);
+    this.host.createPlayer({
+      userId: req.userId,
+      entityId,
+      entityType: "player",
+      gateName: req.gate,
+      connId: req.connId,
+      // 初始视图：样例用 RefreshEntity 当"玩家信息"的编码；content 对框架是不透明字节，
+      // 业务换成自己的 PlayerInfo 即可（客户端按约定的 schema 解）。
+      content: toBinary6(RefreshEntitySchema, create7(RefreshEntitySchema, {
+        entityId,
+        entityType: "player",
+        reason: 0
+      }))
+    });
+  }
+};
+
 // src/main.ts
 import { connect } from "nats";
 async function main() {
@@ -1975,6 +2573,7 @@ async function main() {
   const nodeId = cfg.node.id || `node-${process.pid}`;
   const storage = cfg.storage.enabled ? await openStorage(cfg) : void 0;
   let workQueue;
+  let memoryQueue;
   let natsConn;
   if (cfg.workQueue.enabled) {
     natsConn = await connect({ servers: cfg.workQueue.url });
@@ -1986,7 +2585,8 @@ async function main() {
     });
     console.log(`[main] \u5DE5\u4F5C\u961F\u5217\uFF1AJetStream ${cfg.workQueue.url} stream=${cfg.workQueue.stream} ack_wait=${cfg.workQueue.ackWaitMs}ms max_deliver=${cfg.workQueue.maxDeliver}`);
   } else {
-    workQueue = createMemoryWorkQueue();
+    memoryQueue = createMemoryWorkQueue();
+    workQueue = memoryQueue;
     console.log("[main] \u5DE5\u4F5C\u961F\u5217\uFF1A\u5185\u5B58\uFF08\u5355\u8282\u70B9\uFF1B\u91CD\u542F\u4E22\u6D88\u606F\uFF09");
   }
   const links = [];
@@ -1995,35 +2595,54 @@ async function main() {
     console.log(`[main] \u5DF2\u8FDE\u4E0A gate ${g.host}:${g.port}\uFF08gate_name=${hs.name}\uFF09`);
     links.push(hs);
   }
+  const enterMode = cfg.demo.mode === "enter";
+  const serviceState = enterMode ? storage ? createRedisServiceState(storage.cache) : createMemoryServiceState() : void 0;
   const server = createLogicServer({
     gates: links,
     nodeId,
     graceMs: cfg.session.graceMs,
     workQueue,
-    onLogin: (login) => {
-      if (!login.token) return { ok: false, code: 4, detail: "no token" };
-      return {
-        ok: true,
-        userId: `u-${login.token}`,
-        entityId: `e-u-${login.token}`,
-        entityType: "player",
-        content: new Uint8Array(0)
-      };
+    // 定时器：日历按配置的时区算；轮询在下面按 enabled 启动（测试可以直接 poll）。
+    timers: createTimerService({ timeZone: cfg.timers.timeZone || void 0, tickMs: cfg.timers.tickMs }),
+    ...enterMode ? {
+      enterService: new DemoEnterService({ nodeId }),
+      services: [new SceneService()],
+      serviceState
+    } : {
+      onLogin: (login) => {
+        if (!login.token) return { ok: false, code: 4, detail: "no token" };
+        return {
+          ok: true,
+          userId: `u-${login.token}`,
+          entityId: `e-u-${login.token}`,
+          entityType: "player",
+          content: new Uint8Array(0)
+        };
+      }
     },
     onPlayerCreate: (p) => {
       attachDemoMethods(p);
       if (storage) void loadAndAttach(storage, p);
     }
   });
-  console.log(`[main] \u903B\u8F91\u8282\u70B9 ${nodeId} \u5C31\u7EEA\uFF1A${links.length} \u53F0 gate\uFF0C\u4F1A\u8BDD\u5BBD\u9650 ${cfg.session.graceMs}ms\uFF0C\u5B58\u50A8 ${cfg.storage.enabled ? "on" : "off"}`);
+  const stopPump = enterMode && memoryQueue ? startMemoryWorkQueuePump(memoryQueue, 20) : void 0;
+  console.log(`[main] \u903B\u8F91\u8282\u70B9 ${nodeId} \u5C31\u7EEA\uFF1A${links.length} \u53F0 gate\uFF0C\u4F1A\u8BDD\u5BBD\u9650 ${cfg.session.graceMs}ms\uFF0C\u5B58\u50A8 ${cfg.storage.enabled ? "on" : "off"}\uFF0C\u767B\u5F55\u6A21\u5F0F ${cfg.demo.mode}${stopPump ? "\uFF08\u5185\u5B58\u961F\u5217\u6295\u9012\u6CF5 20ms\uFF09" : ""}`);
+  if (cfg.timers.enabled) {
+    server.timers.start();
+    console.log(`[main] \u5B9A\u65F6\u5668\uFF1A\u6BCF ${cfg.timers.tickMs}ms \u8F6E\u8BE2\uFF0C\u65F6\u533A ${server.timers.timeZone}`);
+  } else {
+    console.log("[main] \u5B9A\u65F6\u5668\uFF1A\u505C\u7528\uFF08\u5B9A\u65F6\u5668\u4ECD\u53EF\u624B\u52A8 poll\uFF09");
+  }
   let shuttingDown = false;
   const shutdown = async (sig) => {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`[main] \u6536\u5230 ${sig}\uFF0C\u5F00\u59CB\u505C\u673A\u2026`);
     try {
+      stopPump?.();
       await server.shutdown();
       for (const l of links) l.close();
+      await workQueue.close();
       await storage?.close();
       await natsConn?.close();
     } catch (err) {
@@ -2061,6 +2680,7 @@ async function openStorage(cfg) {
   console.log(`[main] \u5B58\u50A8\u5DF2\u63A5\uFF1APG ${cfg.storage.pgUrl} + Redis ${cfg.storage.redisUrl}\uFF08\u7F13\u5B58\u6BCF ${cfg.storage.flush.cacheIntervalMs}ms / \u5E93\u6BCF ${cfg.storage.flush.pgIntervalMs}ms\uFF09`);
   return {
     store,
+    cache: redis.cache,
     close: async () => {
       stopFlush();
       await pg.close();

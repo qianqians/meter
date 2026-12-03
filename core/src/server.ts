@@ -41,6 +41,7 @@ import { Group, type ViewContent } from './group';
 import type { EnterService } from './enter_service';
 import type { Service, ServiceHost } from './service';
 import type { ServiceState } from './service_state';
+import { createTimerService, type TimerService } from './timers';
 import type { WorkQueue } from './workqueue';
 
 /** 传输层：与 rpc.ts 同形状——搬 envelope 字节，不认识帧（帧由 gatelink 处理）。 */
@@ -143,10 +144,19 @@ export interface LogicServerOptions {
   bus?: NodeBus;
   /** 节点间请求超时（毫秒，默认 2000）。顶号交接走它——超时就退回落库重建。 */
   nodeRequestMs?: number;
+  /**
+   * 定时器服务（可选）。不给就建一个默认的（进程本地时区、不自动启动轮询）：
+   * 业务用 `server.timers.daily(...)` 挂世界级触发，`entity` 级定时器传 `{ scope: entity }`
+   * 就落进该实体的 Actor 队列（见 timers.ts）。轮询由进程入口 `start()`。
+   */
+  timers?: TimerService;
 }
 
 export interface LogicServerStats {
+  /** 玩家实体建成的次数（登录路径与 service 路径都算）。 */
   logins: number;
+  /** 入口节点认证 + 扇出成功的次数（enterService 模式；实体由 service 节点建，所以与 logins 分开计）。 */
+  enterFannedOut: number;
   /** 下行的目标 gate 不在 `gates` 里（配置漏了某台 gate / 握手还没完成）。 */
   unknownGate: number;
   /** 会话目录占位失败（Redis 不可用 / 超时）而被拒的登录。 */
@@ -192,13 +202,14 @@ export function createLogicServer(opts: LogicServerOptions) {
     }
   }
   const view: ViewContent = opts.view ?? (() => new Uint8Array(0));
+  const timers: TimerService = opts.timers ?? createTimerService();
 
   const entities = new Map<string, Entity>();
   /** userId → 玩家实体：顶号判定靠它（同一账号换了 entityId 也能找到旧对象）。 */
   const byUser = new Map<string, Entity>();
   const groups = new Map<string, Group>();
   const stats: LogicServerStats = {
-    logins: 0, rebinds: 0, loginRejected: 0, unknownEntity: 0, badEnvelope: 0, disconnects: 0,
+    logins: 0, enterFannedOut: 0, rebinds: 0, loginRejected: 0, unknownEntity: 0, badEnvelope: 0, disconnects: 0,
     unknownGate: 0, claimFailed: 0, replacedByOther: 0, reconnects: 0, reconnectMissed: 0,
     handoffs: 0, handoffsIn: 0, handoffMissed: 0, nodeTimeouts: 0,
   };
@@ -361,6 +372,17 @@ export function createLogicServer(opts: LogicServerOptions) {
     return entities.get(id);
   }
 
+  /**
+   * 取或建一个实体：**全局实体**（世界 boss / 全局计数 / 场景容器）用它——固定 id、没有连接、
+   * 只能收客户端调用或服务端调度。存盘与玩家同一套：业务 load 后 `attachDocument`。
+   *
+   * 跨节点唯一性不在框架里保证：世界级对象属于哪个节点是**部署决定**（同一 id 在两台节点各建
+   * 一个就是两个写者）。将来要"谁先注册谁持有"，得在会话目录/consul 上加选主，别在这里猜。
+   */
+  function ensureEntity(id: string, type: string): Entity {
+    return entities.get(id) ?? createEntity(id, type);
+  }
+
   /** 某个账号当前的活实体（没有则 undefined）。 */
   function entityOfUser(userId: string): Entity | undefined {
     return byUser.get(userId);
@@ -376,6 +398,8 @@ export function createLogicServer(opts: LogicServerOptions) {
     const e = entities.get(id);
     if (!e) return false;
     cancelGrace(id);
+    // 实体级定时器先撤：之后到期项不会再往这个队列投工作；已经排进队列的由 Actor.close 丢弃。
+    timers.cancelScope(e);
     for (const g of groups.values()) {
       g.leave(e);
     }
@@ -605,7 +629,7 @@ export function createLogicServer(opts: LogicServerOptions) {
             kick(fwd.connId, gateName, ERR.UNKNOWN, e instanceof Error ? e.message : String(e));
             return;
           }
-          stats.logins++;
+          stats.enterFannedOut++;
           return;
         }
 
@@ -910,7 +934,9 @@ export function createLogicServer(opts: LogicServerOptions) {
   return {
     nodeId,
     stats,
+    timers,
     createEntity,
+    ensureEntity,
     entityOf,
     entityOfUser,
     destroyEntity,
@@ -930,6 +956,8 @@ export function createLogicServer(opts: LogicServerOptions) {
     shutdown: async (): Promise<void> => {
       if (shuttingDown) return;
       shuttingDown = true;
+      // 时钟先停：停机过程中不再有新的定时工作入队（已在队列里的由下面的 fence 兜住）。
+      timers.stop();
       // 宽限期计时器全部取消：停机时不再有“稍后退役”，现在就退役。
       for (const id of [...graceTimers.keys()]) cancelGrace(id);
       for (const p of nodePending.values()) {

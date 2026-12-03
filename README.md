@@ -68,7 +68,7 @@ Creator。**规格的权威记录在 [`goal-and-requirements.md`](goal-and-requi
 
 ## 状态
 
-服务端引擎骨架（gate ⇄ core 端到端已通）。**代码有五处**：`spikes/`（可复现的基准与探针）、`schema/`（框架协议 + codegen 校验）、`core/`（逻辑层运行时：帧头 + RPC 三函数 + 实体/组/global 逻辑服 + 宽限期重连 + 存储接线 + 优雅停机 + JSON 配置进程入口，109 条测试 + e2e）、`gate/`（接入层 Go 骨架：帧头 + 会话表 + 分派 + WSS + resume_token，能起、能回包）、`client/`（客户端 SDK：帧 + 信封 + 登录/重连 + 实体视图，Cocos/Node 双端）。**端到端已通**（SDK 客户端 --WSS--> gate → TS 逻辑服 → 回包/广播/断线重连），但业务逻辑、跨服还没接。
+服务端引擎骨架（gate ⇄ core 端到端已通）。**代码有五处**：`spikes/`（可复现的基准与探针）、`schema/`（框架协议 + codegen 校验）、`core/`（逻辑层运行时：帧头 + RPC 三函数 + 实体/组/global 逻辑服 + 宽限期重连 + 存储接线 + 定时器 + 优雅停机 + JSON 配置进程入口 + 多 service 样板，171 条测试 + 两段 e2e）、`gate/`（接入层 Go 骨架：帧头 + 会话表 + 分派 + WSS + resume_token，能起、能回包）、`client/`（客户端 SDK：帧 + 信封 + 登录/重连 + 实体视图，Cocos/Node 双端）。**端到端已通**（SDK 客户端 --WSS--> gate → TS 逻辑服 → 回包/广播/断线重连），但业务逻辑、跨服还没接。
 
 `docs/mmorpg-verification-plan.md` 中的三个实验**均未执行**——本次会话的 shell（pwsh）不可用（每次调用以 `0xC0000142` / DLL 初始化失败退出），因此没有编译、没有运行、没有测量。该文档是**待执行的协议**，不是实测报告。
 
@@ -92,7 +92,7 @@ cd schema && ./check.sh     # protoc + protoc-gen-go + protoc-gen-es，再跑 11
 
 ### `core/`：逻辑层运行时
 
-`docs/protocol-map.md` 里定的两条硬规格 + **游戏逻辑服**（参考 abelkhan hub 的结构），`npm test` 109 条全过，`npm run e2e` 全链路（真 gate + 逻辑服 + **客户端 SDK**）验收：
+`docs/protocol-map.md` 里定的两条硬规格 + **游戏逻辑服**（参考 abelkhan hub 的结构），`npm test` 171 条全过，`npm run e2e` 全链路（真 gate + 逻辑服 + **客户端 SDK**）验收：
 
 - **8 字节帧头**（`flags:zstd | len:u24 | ts:u32`）：编解码、半包、未知 flag 抛错、`ts` 跨 32 位回绕与异常时钟 clamp
 - **RPC 三函数**（客户端侧）：`callEntity(method, reqBytes, RspSchema)` / `callGroup(method, reqBytes)` / `register(method, ReqSchema, RspSchema, handler)` —— 信封装配、`callback_id` 配对、超时、未知方法丢弃+计数
@@ -104,13 +104,15 @@ cd schema && ./check.sh     # protoc + protoc-gen-go + protoc-gen-es，再跑 11
 - **优雅停机**：`server.shutdown()`（拒新登录 → fence → 全量落盘 → 退役）+ `main.ts` 接 SIGTERM/SIGINT
 - **JSON 配置 + 进程入口**：`config.ts`（与 gate 同款纪律）+ `main.ts`（`-config` / `-dump-config`，演示桩钩子）
 - **NATS 旁路**（`natsmq.ts`）：`entity_{id}_logic_mq` / `entity_{id}_gate_mq` 的 publish/consume 封装
+- **多 service 样板**（`demo_enter.ts`）：`DemoEnterService`（认证 + 扇出）→ `svc.scene` 队列 → `SceneService.createPlayer`；`main.ts` 用 `demo.mode=enter` 切换。`npm run sample:enter` 起**真 gate + 逻辑进程 + 客户端 SDK**，打印"连接 → 扇出 → createPlayer → 本地 Player → 调用闭环"
 
 ```bash
 cd schema && ./check.sh    # codegen → core/src/gen 与 client/src/gen + 帧头一致断言
 cd ../core && npm install && npm test
 cd ../client && npm install && npm test
 cd ../gate && go build -o ../core/scripts/gate-e2e.exe ./cmd/gate         && go build -o ../core/scripts/gencert-e2e.exe ./cmd/gencert   # e2e 用
-cd ../core && npm run e2e   # 客户端走 WSS（自签证书），⑧ 含断线重连
+cd ../core && npm run e2e   # 客户端走 WSS（自签证书），⑧ 含断线重连；⑨ 多 service 登录
+cd ../core && npm run sample:enter   # 可运行样例：客户端连接 → EnterService → createPlayer → 建 Player
 ```
 
 ### `gate/`：接入层骨架（Go）

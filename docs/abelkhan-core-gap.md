@@ -5,11 +5,14 @@
 > **全部剔除**，一条不计。剩下的比较对象是：传输、接入、会话、路由、实体生命周期、调用语义、
 > 跨节点、顶号/重连/迁移、持久化、服务发现、可观测性、客户端 SDK、基础设施。
 >
-> **快照**：abelkhan `bc70034`（2026-11-24「迁移和顶号」，master 最新即此）。
-> **本清单已按当前 meter（`4fb3732` 之后的工作树）复核过一轮**：§1 的行判定就是现状；§2 的逐项
-> 分析、§4 的排序保留为**快照时**的记录（部分"现在没有"的句子已过时，以 §1 与 §7 为准）。
+> **快照**：abelkhan `1e681ba`（2026-11-30「consul」）。相对上一版快照 `bc70034` 只改了两处：
+> 修掉重复的 `ServiceHealth.OnLoop`、把 consul 注册 ID 从 `HubId` 改成 `HubId_ServiceName`——
+> **能力面没有变化**，§1 的判定不受影响。
+> **本清单已按当前 meter（`a6d4f4d` + 2026-12-03 定时器/全局实体）复核**：§1 的行判定就是现状；
+> §2 的逐项分析、§4 的排序保留为**快照时**的记录（部分"现在没有"的句子已过时，以 §1、§7.3 与 §8 为准）。
 > 2026-11-27 第二轮：WSS、断线重连、存储接线、优雅停机、core JSON 配置、客户端 SDK、
 > 取消可靠投递——七项落地（行 1/13/15/21/22/23 与 §2.4）。
+> 2026-12-03 第三轮：定时器（行 18）、全局实体（行 17）——最后两项"玩法地基"落地。
 > 结论都给了文件位置，可逐条复核。**abelkhan 侧只看能力有无，不评价其质量**——它的已知质量问题
 > 单列在 §5，免得把"它做错了"误读成"我们不用做"。
 
@@ -17,7 +20,7 @@
 
 ## 0. 结论
 
-**差的是四个子系统，不是消息条数。**
+**差的是三个子系统，不是消息条数。**
 
 | 缺口 | 权重 | 一句话 |
 |---|---|---|
@@ -25,14 +28,15 @@
 | ~~可靠投递 + ack~~ | **非目标** | （2026-11-27 定）：重连 + 顶号已覆盖在线玩家的语义连续性，离线补偿（邮件/公告）由业务自建；协议里的 `AckReliable` 已删 |
 | ~~会话生命周期（顶号 / 断线重连）~~ | 已补 | 顶号（同节点 rebind + **跨节点 handoff 接管**，只有 miss 才重建）、断线重连（宽限期 + resume_token + 全量重同步 + SDK 自动退避）都已闭环；**迁移**仍是"客户端重新登录承载"，状态不搬 |
 | ~~持久化~~ | 已接线 | entity 持有 `Document`：登录 load（Redis→PG）→ 退役/停机 save（先库后缓存）→ 周期双间隔写盘。**真驱动链路（PG+Redis）未在本机验证**（两服务都没起，集成用例 skip） |
+| ~~全局实体 / 定时器~~ | 已补（12-03） | `server.ensureEntity` + `src/timers.ts`：固定 id 的全局对象、tick/日/周触发；实体级回调进 Actor 队列 |
 | 观测 + GM 后台 | 中 | abelkhan 有、meter 没有；~~客户端 SDK~~ 已补（TS/Cocos，`client/` 包） |
 | 跨节点通道 | 中 | `logic_logic.proto` 只有一条 `CrossCallNotify`，没有传输、没有所有权表 |
 
-反过来的：**RPC 语义（错误码 / 超时 / 未知方法）、帧头、配置、NATS 旁路、e2e 与协议结构断言，meter 比
-abelkhan 整齐**，这五项不用补，补了是倒退。
+反过来的：**RPC 语义（错误码 / 超时 / 未知方法）、帧头、配置、NATS 旁路、定时器、e2e 与协议结构断言，
+meter 比 abelkhan 整齐**，这些不用补，补了是倒退。
 
-体量上：框架面 abelkhan ≈ 10.2k 行（含 C# 客户端 SDK 与监控），meter ≈ 4.5k 行（不含测试与 codegen）。
-要补齐上述缺口，估算 **+3.5k ~ 5k 行**（含测试），其中调度与持久化占一半。
+体量上：框架面 abelkhan ≈ 10.2k 行（含 C# 客户端 SDK 与监控），meter ≈ 5k 行（不含测试与 codegen）。
+剩余三条缺口估算 **+1.2k ~ 1.6k 行**（迁移 0.5k、观测+GM 0.5k、跨节点调用 0.4k，均含测试）。
 
 ---
 
@@ -44,7 +48,7 @@ abelkhan 整齐**，这五项不用补，补了是倒退。
 | 2 | 分帧 | 4 字节小端长度前缀，64 KB 硬上限，WebSocket 里又套一层 | 8 字节帧头 `flags｜len:u24｜ts:u32`，两端逐字节一致 + 黄金向量 | ⭐ meter |
 | 3 | 心跳 / 空闲清理 | `HeartBeats{}` + gate 10s / hub 8s 超时扫描 | `HeartBeat` 由 gate 答 `HeartBeatResult`、空帧 pong；**但没有空闲扫描**——只有 WS 90s 读超时 | 🟡 |
 | 4 | 会话表 | gate `_clients`（userId 线性查）+ `Client._dictEntityNetwork` | `conn ⇄ (user, entity, node)` 双向 O(1) + `Rebind` | ✅（meter 略好） |
-| 5 | 服务级路由 | `service_name` → `_services` 字典，请求按服务分发 | `service_name` 字段有，gate 写死 `"auth"`，逻辑层无服务表 | 🟡 |
+| 5 | 服务级路由 | `service_name` → `_services` 字典，请求按服务分发 | `GateForwardClientRequestService.service_name` + gate 的 `client.enter_service`（登录投给入口节点）；service 侧 `svc.{name}` 队列 + `svc:{userId}` 在线表；**目标节点仍是静态配置**（`targets` 手填），没有按负载/健康选节点 | 🟡 |
 | 6 | 实体生命周期下行 | create / createRemote / deleteRemote / refresh / kickOff | 同左，`gate/internal/hub/logic.go` 全部实现 | ✅ |
 | 7 | 组播 / 广播 | `Group`（clients + entities + players），global 全服扇出 | `Group`（按 conn 去重）+ `global.rpcNotify`，Envelope 只 marshal 一次 | ✅ |
 | 8 | **实体串行调度** | `Actor`：每实体一条串行队列，自调度 claim 协议，异常隔离 | `src/actor.ts`：每实体串行队列 + `fence()` + `close()`，`dispatch` 只入队 | ✅ |
@@ -56,20 +60,21 @@ abelkhan 整齐**，这五项不用补，补了是倒退。
 | 14 | **迁移** | 六阶段：切割(fence)→落地(Save)→重建(Load+replay)→转尾→墓碑静默→gate re-point；失败回滚 | 协议里明确删掉 `TransferPrepare/Commit`（改为"落库→按 key 重新加载"），代码 0 行 | ❌ |
 | 15 | 持久化 | `MongoProxy` + `Player.Save()`（但恒成功、从未被调用） | `Document<T>` + PG jsonb + 版本 CAS + Redis 缓存 + 双间隔周期写盘，且**已接生命周期**：`entity.attachDocument`（登录 load：Redis→PG）→ 退役/停机 save（先库后缓存）→ SIGTERM 全量冲刷。**真驱动链路未验证**（本机无 PG/Redis，集成用例 skip） | ✅（待环境验证） |
 | 16 | 服务发现 | gate/hub 都注册；hub watch consul 自动连 gate；**下线不处理** | gate 注册 + TTL 心跳 + 状态 note + 优雅注销；逻辑层**手填 host:port**，不发现 | 🟡 |
-| 17 | 全局实体 | `GlobalEntity`（可存盘的全局单例） | 只有 `global.rpcNotify` 广播助手，无全局实体概念 | ❌ |
-| 18 | 定时器 | `TimerService`：tick / 日 / 周 / 月 / 循环日 / 循环周，主循环 16ms Poll | 无（业务只能 `setTimeout`） | ❌ |
+| 17 | 全局实体 | `GlobalEntity`（可存盘的全局单例） | `server.ensureEntity(id, type)`：固定 id、无连接、可挂 `Document` 存档、可挂定时器；与玩家实体同一套 Actor/存储。**跨节点唯一性仍由部署决定**（不在框架里选主） | ✅（语义等价，非分布式单例） |
+| 18 | 定时器 | `TimerService`：tick / 日 / 周 / 月 / 循环日 / 循环周，主循环 16ms Poll；回调跑在 Poll 线程 | `src/timers.ts`：`after` / `every` / `daily` / `weekly`；最小堆精确到期；**带 scope 的回调进实体 Actor 队列**（与客户端请求串行）；IANA 时区；`start(tickMs)` 驱动、`stop()` 全取消 | ⭐ meter（串行 + 时区；abelkhan 回调不落实体队列） |
 | 19 | 观测 | Prometheus `/metrics` + OTLP trace + 真 `/health`（主循环存活 + 依赖探针）+ 慢调用日志 | `hub.Stats()` 计数器 + consul note；**无 `/metrics`、无 `/health`、无 trace、无慢调用日志**；`log.*` 配置项一个都没生效 | ❌ |
 | 20 | GM / 后台 | admin HTTP：大盘 / 玩家 / 支付 / GM 队列 / 邮件 | 无 | ❌ |
 | 21 | 客户端 SDK | C#：帧、重连退避、KickOff 不重连、实体重同步、可靠消息 ack | **TS/Cocos SDK**（`client/` 包）：帧（与 core 逐字节一致，check.sh 断言）、信封、`callEntity`（schema 值推断）、实体视图、serverCall、心跳自动、指数退避重连；Node 适配单独入口（`ws` 不进 Cocos 构建） | ✅（语言栈不同：C# ↔ TS） |
-| 22 | 优雅停机 | gate/hub 都只是 `_isRun=false` + 关监听（不排空、不落盘、不注销） | gate：deregister + `Shutdown`；**逻辑层 `server.shutdown()`**：拒新登录（TARGET_BUSY）→ fence 全部在途 → 全量落盘 → 退役全部实体 → 断链路；`main.ts` 接 SIGTERM/SIGINT | ⭐ meter |
+| 22 | 优雅停机 | gate/hub 都只是 `_isRun=false` + 关监听（不排空、不落盘、不注销） | gate：deregister + `Shutdown`；**逻辑层 `server.shutdown()`**：停时钟 → 拒新登录（TARGET_BUSY）→ fence 全部在途 → 全量落盘 → 退役全部实体 → 断链路；`main.ts` 接 SIGTERM/SIGINT | ⭐ meter |
 | 23 | 配置 | `args[0]` 读 JSON，无默认值合并/校验/热更 | **两侧同款**：gate 与 core 都是结构体即文档 + `//` 键注释 + dump 往返 + 启动校验；core 另有 `main.ts` 进程入口（`-config` / `-dump-config`） | ⭐ meter |
 | 24 | 消息队列旁路 | 无（全靠 Redis list） | NATS `entity_{id}_gate_mq` / `_{id}_logic_mq`，订阅随会话生命周期 | ⭐ meter |
 
-**计数（2026-11-27 第二轮复核后）**：⭐ meter 反超 **6**（分帧、调用语义、配置、NATS 旁路、断线重连、
-优雅停机），✅ 对齐 **9**（WSS、会话表、实体生命周期、组播/广播、实体串行调度、顶号、持久化（待
-环境验证）、客户端 SDK、心跳半成品外的那几项），🟡 半成品 **4**（服务级路由、心跳空闲清理、
-跨节点通道、服务发现），❌ 缺失 **4**（迁移、全局实体、定时器、观测与 GM 后台）。➖ 非目标 **1**
-（可靠投递，`AckReliable` 已从 `gate.proto` 删除——理由见 §2.4）。剩余逻辑按优先级列在 §7。
+**计数（2026-12-03 第三轮复核后；上一版把 ⭐ 行 12 漏出了计数，这里一并纠正）**：⭐ meter 反超 **8**
+（分帧、调用语义、顶号交接、断线重连、定时器、优雅停机、配置、NATS 旁路），✅ 对齐 **8**
+（WSS、会话表、实体生命周期、组播/广播、实体串行调度、持久化（待环境验证）、客户端 SDK、全局实体），
+🟡 半成品 **4**（服务级路由、心跳空闲清理、跨节点通道、服务发现），❌ 缺失 **3**（迁移、观测、
+GM / 后台）。➖ 非目标 **1**（可靠投递，`AckReliable` 已从 `gate.proto` 删除——理由见 §2.4）。
+剩余的账按"能不能开始玩法开发"重排在 §8。
 
 ---
 
@@ -327,12 +332,17 @@ meter：定稿 PostgreSQL + "存储访问下沉为 hub 内的一个模块，不�
   归属判定都靠它；续期只续会话表里的在线连接，记录不会永生。
 - **验收**：e2e ⑧——断网（`simulateDrop`）后重连，同一个 `entity_id`、复用实体、调用闭环不丢。
 
-### 7.3 定时器 —— 玩法地基
+### 7.3 定时器 —— ✅ 已补（2026-12-03）
 
-- **有**：storage 的 `startAutoFlush`（只用于写盘）。
-- **缺**：逻辑层的 tick 源（每实体 / 每场景）、日 / 周 / 循环触发。没有它，buff、刷新、活动、离线结算
-  都写不出来。
-- **abelkhan**：`TimerService`（tick / 日 / 周 / 月 / 循环日 / 循环周，主循环 16ms Poll）。
+- **有**：`src/timers.ts` —— `after` / `every` / `daily` / `weekly`；最小堆按到期时间精确调度
+  （`poll()` 只决定精度）；**带 `scope` 的回调走 `entity.post()` 进 Actor 队列**，与客户端请求串行；
+  日历按 IANA 时区（`Intl` 反推 epoch，跨 DST 不漂移）；`start(tickMs)` / `stop()`；
+  配置 `timers.{enabled,tickMs,timeZone}`；实体销毁时 `cancelScope` 自动撤销。
+- **没做**：指定某年某月某日的一次性月历；"错过一整天的每日只补一次"是框架语义，业务若要求
+  "每天都必须跑一遍"得自己按日期判断。
+- **abelkhan**：`TimerService`（tick / 日 / 周 / 月 / 循环日 / 循环周，16ms Poll）；回调跑在 Poll
+  线程上，UTC 硬编码——能力对齐，语义上 meter 更安全。
+- **验收**：17 条 `timers.test.ts` + 3 条 `server.test.ts`（与慢请求串行、销毁取消、停机停钟）。
 
 ### 7.4 可靠投递 + ack —— 非目标（见 §2.4）
 
@@ -365,21 +375,80 @@ meter：定稿 PostgreSQL + "存储访问下沉为 hub 内的一个模块，不�
 
 - **逻辑层服务发现**：现在每台 gate 都要手工 `connectGate`；新增/下线 gate 要改逻辑层配置。abelkhan
   是 watch consul 自动连（但它只加不减）。
-- **全局实体**：跨场景单例（世界 boss、全局计数）——meter 只有 `global.rpcNotify` 广播，没有实体。
+- **全局实体**：✅ `server.ensureEntity(id, type)`（固定 id、无连接、可挂 `Document`）；**跨节点选主**
+  仍未做——同一 id 在哪台节点创建是部署决定。
 - **GM / 后台最小面**：在线数、踢人、封禁、补发、查档。
-- **客户端 SDK**：Cocos/TS 的帧、信封、`RpcMap`、重连、实体重同步、ack——abelkhan 有 C# 版可参照，
-  meter 一行都没有。
+- **客户端 SDK**：✅ 已补（`client/` 包，TS/Cocos + Node 双端），见 §1 行 21。abelkhan 的 C# 版
+  只是语义参照。
 
 ### 7.9 接入层加固（与 abelkhan 差距不大）
 
-- **WSS 监听**：证书配置已校验，但没有 TLS listener（abelkhan 有 Kestrel + pfx）。
+- **WSS 监听**：✅ 已补（`ListenAndServeTLS`，证书必配；见 §1 行 1）。
 - **心跳驱动的空闲清理**：现在只有 90s 读超时，半死连接占资源 90s；abelkhan 是 10s / 8s 扫描。
 - **限流 / 背压 / 写缓冲上限**：abelkhan 也没有。
 - **压缩**：`flags` 的 zstd 位两端都没接（abelkhan 也没接）。
 
 ### 一句话
 
-骨架（路由 · 调度 · 顶号 · 会话目录 · 节点总线 · 存储模块）已经对齐，部分反超；剩下的是**闭环**：
-~~把存储接进生命周期、把重连补上~~ ✅（2026-11-27）；剩下的是给逻辑层一条时间轴（定时器）、
-观测与运维面、迁移触发器——可靠投递已定非目标，不再等它；
-然后才是迁移与运维。
+骨架（路由 · 调度 · 顶号 · 会话目录 · 节点总线 · 存储模块 · 定时器）已经对齐，部分反超；
+剩下的是**三条硬缺失**（迁移、观测、GM）与**四项半成品**（跨节点调用、服务发现、心跳空闲清理、
+服务级路由）——可靠投递已定非目标，不再等它。判断与顺序见 §8。
+
+---
+
+## 8. 复查（2026-12-03）：从"补齐框架"转到"能开始逻辑开发"
+
+### 8.1 11-27 ~ 12-03 这几次提交落了什么
+
+| 提交 | 内容 | 对差距表的影响 |
+|---|---|---|
+| `51a3efa`（11-27） | 顶号收尾、会话目录、宽限期重连、跨 gate 寻址、存储接线 | 行 12 / 13 / 15 转 ✅/⭐ |
+| `33b05a3`（11-27） | 存储缓冲层：`Document` / PG jsonb / Redis / 双间隔周期写盘 + 写盘测试 | 行 15 的"模块"部分 |
+| `4fb3732`（11-27） | 差距清单第二轮复核 | 文档 |
+| `8cd59e5`（11-28） | `client/` 客户端 SDK（TS/Cocos + Node）、e2e ⑧ 断线重连 | 行 21 转 ✅ |
+| `a6d4f4d`（11-30） | **跨节点顶号交接**（`HubSessionHandoff`，属主节点原地 rebind，不搬状态）；**多 service 基础件**（`EnterService` / `Service` / `WorkQueue` / `ServiceState`）；gate 的 `client.enter_service` 路由与"一条连接多实体"；core 配置/停机测试 | 行 12 从 ✅ 抬到 ⭐；多 service 是 abelkhan 有、meter 现在**对齐**（未单列成行） |
+| 2026-12-03（本轮） | `src/timers.ts` + `Entity.post` + `server.ensureEntity` + 配置/接线/测试 | 行 17 / 18 转 ✅/⭐ |
+| 2026-12-03（第二轮） | **多 service 端到端样板**：`demo_enter.ts`（`DemoEnterService` + `SceneService`）、`main.ts` 的 `demo.mode=single|enter`、内存队列投递泵、e2e ⑨（真 gate + `client.enter_service`） | 多 service 从"地基可用"转"有样板可抄" |
+
+**多 service 的真实状态**：✅ 端到端已通——gate 的 `client.enter_service` 把登录只投给入口节点 →
+`DemoEnterService.login/enterService` 认证 + 扇出 → `svc.scene` 队列 → `SceneService.createPlayer` →
+gate 回 `LoginResult`；e2e ⑨ 验收了实体、`svc:{userId}` 在线表与调用闭环。另外提供了一条
+**可运行样例**（`npm run sample:enter`：真 gate + 逻辑进程 + 客户端 SDK，打印"连接 → 扇出 →
+createPlayer → 客户端建 Player"）。单进程/多进程是同一份代码（多进程拆 nodeId + JetStream/Redis）。
+**还没接**的是跨节点顶号/重连的扇出（service 侧 `createPlayer` 没有再 claim 会话目录），见 §8.4 第 2 项。
+
+### 8.2 现在的账（24 项，口径不变）
+
+| 判定 | 数量 | 项 |
+|---|---|---|
+| ⭐ meter 反超 | 8 | 分帧、调用语义、顶号交接、断线重连、定时器、优雅停机、配置、NATS 旁路 |
+| ✅ 对齐 | 8 | WSS、会话表、实体生命周期、组播/广播、实体串行调度、持久化（待环境验证）、客户端 SDK、全局实体 |
+| 🟡 半成品 | 4 | 服务级路由、心跳空闲清理、跨节点实体调用、逻辑层服务发现 |
+| ❌ 缺失 | 3 | 迁移、观测、GM / 后台 |
+| ➖ 非目标 | 1 | 可靠投递 + ack |
+
+### 8.3 对"开始逻辑开发"的准入判断
+
+**结论：可以开始。** 玩法的地基已经齐：实体/组/global、Actor 串行、RPC 三函数、存储（接进登录/退役/
+停机）、重连与顶号、定时器、客户端 SDK、配置与优雅停机。
+
+- 三项缺失里，**观测与 GM 不阻塞写玩法**（本地开发不需要 dashboard）；**迁移**只在"换线/换场景"
+  时才需要，单场景原型可以先不做。
+- 四项半成品里，**跨节点实体调用**是组队 / 交易 / 协战这类跨域玩法的前置；**服务发现**是扩容前置；
+  心跳空闲清理与服务级路由是接入层打磨。
+- 真正该先补的不是"更多框架"，而是**一条业务样板**——已落地：`demo_enter.ts` + `main.ts` 的
+  `demo.mode=enter` + e2e ⑨ 把"登录扇出 → scene 建实体 → 调用闭环"串起来了。下一个样板不是在框架里，
+  而是在 scene service 里放第一个业务域（背包 / 任务）。
+
+### 8.4 下一轮建议顺序（按"补完能开什么"排）
+
+1. ~~**EnterService / Service 端到端接线**（0.3k）~~ ✅ 2026-12-03：`demo_enter.ts` + `main.ts`
+   `demo.mode=enter` + e2e ⑨（真 gate 的 `client.enter_service`）。剩余"跨节点顶号/重连的扇出"
+   并入第 2 / 5 项。
+2. **`CrossCallNotify` 收发 + 实体所有权表**（0.4k）：补完：组队、交易、跨场景协战能写。
+3. **`/health` + `/metrics` + 慢调用日志**（0.3k）：`hub.Stats()` 已现成，补完：能上测试服观察。
+4. **GM 最小面**（0.2k）：在线数、踢人、封号、补发。补完：运营能自己处理线上问题。
+5. **迁移触发**（0.5k）：客户端重登这条路已通，缺"落库 → 目标节点重载 → gate re-point"的框架触发。
+6. **心跳空闲清理 + 逻辑层 consul watch**（0.2k）：接入层与扩容的收尾。
+
+可靠投递仍然排最后（非目标）；要恢复，§2.4 的语义记录还在。

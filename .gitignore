@@ -92,3 +92,6 @@ node_modules/
 
 # schema/check.sh 的中间产物（descriptor set + 校验用 bundle）
 .build/
+
+# 可运行样例的临时 bundle（npm run sample:enter 会先构建）
+core/scripts/.sample.bundle.mjs

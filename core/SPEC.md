@@ -14,8 +14,9 @@ tags: [typescript, logic-layer]
 
 世界状态的持有者与唯一写者的所在层。当前只到**运行时骨架**：帧头、RPC 三函数、每实体串行队列
 （Actor）、实体 / 组 / global 逻辑服、**多 gate 链路与跨 gate 寻址**、会话目录占位与**跨节点顶号**、
-**断线宽限期与重连**、**存储接线（entity 持有 Document）**、**优雅停机**、**JSON 配置与进程入口**、
-主动连入 gate 的链路、NATS 旁路封装。AOI、战斗判定、任务这些还没写。
+**断线宽限期与重连**、**存储接线（entity 持有 Document）**、**定时器（tick / 每日 / 每周）**、
+**优雅停机**、**JSON 配置与进程入口**、主动连入 gate 的链路、NATS 旁路封装。AOI、战斗判定、任务
+这些还没写。
 
 ## 边界
 
@@ -129,11 +130,40 @@ tags: [typescript, logic-layer]
 **客户端共享代码不要 import `storage/`**（它带 `pg` / `redis` 两个 Node 驱动）；`entity.ts` 只
 type-only import `storage/types`，不碰驱动。
 
+## 定时器（`src/timers.ts`）——玩法地基
+
+位置与 abelkhan 的 `core/TimerService.cs` 相同（框架给时钟，业务挂回调），实现按本仓库的执行模型
+重写。三条硬约定：
+
+- **回调落进实体队列**：`scope: entity` 的定时器不直接调回调，而是 `entity.post()` 进该实体的
+  Actor 队列——与客户端请求共用同一条串行队列。buff 结算、场景刷新、怪物重生的状态读写因此
+  不会和客户端操作交错；不带 scope 的世界级定时器（每日重置、活动开关）才直接执行。
+  这是 abelkhan 没有的保证（它的回调跑在 Poll 线程上）。
+- **到期时间精确算，轮询只管精度**：最小堆按 `(due, seq)` 排序，`poll(now)` 跑掉所有 `due <= now`
+  的项；`every` 迟到时只补一次，跳过的周期计入 `stats.skipped`（不补一轮风暴）。生产由
+  `start(tickMs)` 驱动（`tickMs` 默认 100，配置 `timers.tickMs`），停机 `stop()` 取消全部。
+- **日历按 IANA 时区**：`daily(h,m,s)` / `weekly(weekday,h,m,s)` 用 `Intl` 取墙上时间再反推 epoch，
+  跨 DST 不漂移；默认进程本地时区，配置 `timers.timeZone` 覆盖（**多节点必须一致**）。
+
+```ts
+server.timers.daily(5, 0, 0, () => world.resetDaily());            // 世界级：每天 05:00
+server.timers.every(1000, () => scene.tick(), { scope: scene });   // 实体级：进 Actor 队列
+const h = server.timers.after(30_000, () => buff.expire());        // h.cancel() 取消
+```
+
+**实体销毁自动撤销**：`destroyEntity` 先 `timers.cancelScope(entity)`；正在队列里的那一条由
+`Actor.close()` 丢弃，`scope.post` 对已关闭队列返回 false，定时器随之自我取消。
+
+**全局实体**：`server.ensureEntity(id, type)` 取或建（固定 id、没有连接、可 `attachDocument` 存档），
+世界 boss / 全局计数 / 场景容器用它。跨节点唯一性**不在框架里保证**——同一 id 在哪个节点创建是
+部署决定；要做"谁先注册谁持有"得在会话目录或 consul 上加选主，不要在这里猜。
+
 ## 停机与进程入口（2026-11-27）
 
-- **`server.shutdown()`**（幂等）：拒新登录（KickOff `TARGET_BUSY=11`）→ 取消全部宽限期计时器 →
-  `fence()` 全部在途调用 → 等在途退役存档 → **全量落盘**（挂了文档的实体挨个 `save`，不等周期）→
-  退役全部实体（钩子照跑）→ 退总线。断 gate 链路与关存储连接由 `main.ts` 做（它握着 socket 与驱动）。
+- **`server.shutdown()`**（幂等）：停定时器时钟 → 拒新登录（KickOff `TARGET_BUSY=11`）→ 取消全部
+  宽限期计时器 → `fence()` 全部在途调用 → 等在途退役存档 → **全量落盘**（挂了文档的实体挨个 `save`，
+  不等周期）→ 退役全部实体（钩子照跑）→ 退总线。断 gate 链路与关存储连接由 `main.ts` 做
+  （它握着 socket 与驱动）。
 - **`src/main.ts`**：进程入口（`-config` / `-dump-config`）。读 `src/config.ts` 的 JSON 配置
   （与 gate 同款纪律：默认值唯一来源、`//` 键注释、dump 往返、启动校验），连全部 gate，
   演示桩 `onLogin` / `onPlayerCreate`（`entity.attack` 回显 + 玩家文档 load/attach）。
@@ -160,7 +190,7 @@ type-only import `storage/types`，不碰驱动。
 记配对号，逻辑层只发 `hub.createPlayerEntity`（gate 据此回 `LoginResult` / `ReconnectResult`）；
 `HeartBeat` 与空帧 ping 由 gate 直接答。逻辑层在 `gate.clientUplink` 里只看到 logout。
 
-## 多 service 扇出（EnterService，进行中）
+## 多 service 扇出（EnterService / Service）
 
 玩家会同时处于多个 service（场景 / 门派 / 帮会 / 排行榜……）。设计：**gate → EnterService → 各 service**，
 EnterService 认证后按 Redis 里的"这个人在哪些 service 有对象"逐个发 `ClientRequestService{service, gate,
@@ -195,7 +225,7 @@ service 节点发来，gate 据此回 LoginResult）。`onLogin` 与 `enterServi
 该 service 自己的队列 → `Service.onRequestService()`（建/rebind）→ 它发 `hub.createPlayerEntity` →
 gate 回 `LoginResult`（场景先行，其余异步）。
 
-已经落地的基础件（本轮，**不改变现有登录行为**）：
+已经落地的基础件（2026-11-30；**默认登录行为不变**，main 用 `demo.mode` 显式切换）：
 
 - `src/service.ts`：接收端基类（每 service 一条队列，成功才 ack）。子类只实现
   `onRequestService(req)`；基类通过 `this.host` 给它三样能力：`entityOfUser` / `entityOf` /
@@ -214,9 +244,27 @@ gate 回 `LoginResult`（场景先行，其余异步）。
   复用 `CacheClient`（一个键一次 GET/SET），坏数据当"没有记录"。唯一写者是 EnterService。
 - gate：`client.enter_service` 路由（见 gate SPEC）。
 
-**还没接**：EnterService 的登录扇出与 `ClientRequestService` 收发；service 侧的"建对象 / rebind"；
-顶号与迁移的扇出。**重连也只恢复主实体**（gate 的近期会话按主属主记），多 service 时其余对象拿到的是旧
-conn_id——要么重连时一并扇出，要么各 service 按 `userId` 自己认。
+**端到端样板（2026-12-03）**：`src/demo_enter.ts` 把整条链路串起来——
+
+```ts
+// 入口节点：认证 + 扇出（demo_enter.ts 里的实现）
+const enter = new DemoEnterService({ nodeId });   // login() / enterService()
+// 场景 service：收到就建/复用实体（createPlayer 自带顶号三条规则，重复投递天然幂等）
+const scene = new SceneService();                 // onRequestService() → host.createPlayer()
+createLogicServer({ gates, nodeId, workQueue, serviceState,
+  enterService: enter, services: [scene] });
+```
+
+`main.ts` 用 `demo.mode: 'single' | 'enter'` 切换两种登录路径；e2e ⑨ 用真 gate 的
+`client.enter_service` 验收了「登录 → 扇出 → scene 建实体 → LoginResult → 调用闭环」。
+**单进程 / 多进程是同一份代码**：多进程把入口与 service 拆成不同 nodeId，`workQueue` 换 JetStream，
+`serviceState` 换 Redis；内存队列的单节点进程由 `startMemoryWorkQueuePump` 驱动投递
+（JetStream 自带推送，不需要泵）。
+
+**还没接**：跨节点顶号/重连的扇出——service 侧 `createPlayer` 只跑**本地**顶号三条规则，
+没有再向会话目录 claim；重连只恢复主实体（gate 的近期会话按主属主记），其余 service 对象拿到的是旧
+`conn_id`。所以多进程部署下"一个人只有一个写者"仍要靠后续的顶号/迁移扇出补齐；单进程/单 gate
+（本仓库样板与 e2e）不受影响。
 
 **gate 侧已就位**（多实体路由）：一条连接可以绑多个实体（id 各不相同），`byConn` 只留主属主
 （第一个绑上来的 = 场景），其余进 `byEntity`；上行按 `entity_id` 路由、断开时对每个实体各发一条

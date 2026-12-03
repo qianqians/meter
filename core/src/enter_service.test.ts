@@ -138,7 +138,8 @@ describe('入口节点（createLogicServer + enterService）', () => {
     expect((await node.state.load('u-tk')).scene.node).toBe('n-scene');
     // 入口节点不该自己发 createPlayerEntity（那是 service 节点的事）
     expect(node.sent.length).toBe(0);
-    expect(node.server.stats.logins).toBe(1);
+    expect(node.server.stats.enterFannedOut).toBe(1);
+    expect(node.server.stats.logins).toBe(0); // 实体由 service 建，入口节点不提前记
   });
 
   it('登录被拒：踢线（NOT_AUTHED），一条工作都不发', async () => {

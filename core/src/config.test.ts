@@ -165,3 +165,73 @@ describe('workQueue（JetStream / 内存）', () => {
     expect(back.workQueue).toEqual(cfg.workQueue);
   });
 });
+
+describe('timers', () => {
+  const withGate = () => {
+    const cfg = defaultConfig();
+    cfg.gates.push({ host: '127.0.0.1', port: 9002 });
+    return cfg;
+  };
+
+  it('默认开：100ms 轮询、空时区（= 进程本地时区）', () => {
+    const cfg = defaultConfig();
+    expect(cfg.timers).toEqual({ enabled: true, tickMs: 100, timeZone: '' });
+  });
+
+  it('tickMs 越界、非法 IANA 时区都在启动时报错', () => {
+    let cfg = withGate();
+    cfg.timers.tickMs = 0;
+    expect(() => validateConfig(cfg)).toThrow(/tickMs/);
+
+    cfg = withGate();
+    cfg.timers.tickMs = 60_001;
+    expect(() => validateConfig(cfg)).toThrow(/tickMs/);
+
+    cfg = withGate();
+    cfg.timers.timeZone = 'Mars/Olympus';
+    expect(() => validateConfig(cfg)).toThrow(/timeZone/);
+
+    cfg = withGate();
+    cfg.timers.timeZone = 'Asia/Shanghai';
+    expect(() => validateConfig(cfg)).not.toThrow();
+  });
+
+  it('dump 带 timers 段（含注释键），且能读回', async () => {
+    const cfg = withGate();
+    cfg.timers.enabled = false;
+    cfg.timers.tickMs = 250;
+    cfg.timers.timeZone = 'Asia/Shanghai';
+
+    const out = dumpConfig(cfg);
+    expect(out).toContain('"//timeZone"');
+
+    const back = await loadConfig(write(out));
+    expect(back.timers).toEqual({ enabled: false, tickMs: 250, timeZone: 'Asia/Shanghai' });
+  });
+});
+
+describe('demo.mode', () => {
+  const withGate = () => {
+    const cfg = defaultConfig();
+    cfg.gates.push({ host: '127.0.0.1', port: 9002 });
+    return cfg;
+  };
+
+  it('默认 single；只接受 single / enter', () => {
+    expect(defaultConfig().demo.mode).toBe('single');
+    const cfg = withGate();
+    cfg.demo.mode = 'enter';
+    expect(() => validateConfig(cfg)).not.toThrow();
+    cfg.demo.mode = 'multi' as unknown as 'single';
+    expect(() => validateConfig(cfg)).toThrow(/demo.mode/);
+  });
+
+  it('dump 带 demo 段（含注释键），且能读回', async () => {
+    const cfg = withGate();
+    cfg.demo.mode = 'enter';
+    const out = dumpConfig(cfg);
+    expect(out).toContain('"//mode"');
+    const back = await loadConfig(write(out));
+    expect(back.demo.mode).toBe('enter');
+  });
+});

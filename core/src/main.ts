@@ -17,9 +17,13 @@ import { loadConfig, dumpConfig, defaultConfig, type LogicConfig } from './confi
 import { connectGate } from './gatelink';
 import { createLogicServer } from './server';
 import type { Entity } from './entity';
+import type { Login } from './gen/gate_pb';
 import { attachDemoMethods } from './demo';
 import { createDocumentStore, startAutoFlush, createPgExecutor, createRedisCache } from './storage';
-import { createJetStreamWorkQueue, createMemoryWorkQueue, type WorkQueue } from './workqueue';
+import { createJetStreamWorkQueue, createMemoryWorkQueue, startMemoryWorkQueuePump, type MemoryWorkQueue, type WorkQueue } from './workqueue';
+import { createMemoryServiceState, createRedisServiceState } from './service_state';
+import { DemoEnterService, SceneService } from './demo_enter';
+import { createTimerService } from './timers';
 import { connect, type NatsConnection } from 'nats';
 
 async function main(): Promise<void> {
@@ -42,6 +46,7 @@ async function main(): Promise<void> {
   // ---- 工作队列：EnterService 的 requestService 往这儿投，service 在各自队列上消费 ----
   // 开 = JetStream（至少一次、跨节点）；关 = 进程内队列（单节点本地，重启丢消息）。
   let workQueue: WorkQueue;
+  let memoryQueue: MemoryWorkQueue | undefined;
   let natsConn: NatsConnection | undefined;
   if (cfg.workQueue.enabled) {
     natsConn = await connect({ servers: cfg.workQueue.url });
@@ -53,7 +58,8 @@ async function main(): Promise<void> {
     });
     console.log(`[main] 工作队列：JetStream ${cfg.workQueue.url} stream=${cfg.workQueue.stream} ack_wait=${cfg.workQueue.ackWaitMs}ms max_deliver=${cfg.workQueue.maxDeliver}`);
   } else {
-    workQueue = createMemoryWorkQueue();
+    memoryQueue = createMemoryWorkQueue();
+    workQueue = memoryQueue;
     console.log('[main] 工作队列：内存（单节点；重启丢消息）');
   }
 
@@ -65,21 +71,38 @@ async function main(): Promise<void> {
     links.push(hs);
   }
 
+  // enter 模式同时挂入口（DemoEnterService）与 scene service（SceneService），单进程即可跑通；
+  // 多进程部署时把两者拆成不同 nodeId，workQueue 换 JetStream、serviceState 换 Redis
+  // （storage.enabled 时这里直接用同一份 Redis）。
+  const enterMode = cfg.demo.mode === 'enter';
+  const serviceState = enterMode
+    ? (storage ? createRedisServiceState(storage.cache) : createMemoryServiceState())
+    : undefined;
   const server = createLogicServer({
     gates: links,
     nodeId,
     graceMs: cfg.session.graceMs,
     workQueue,
-    onLogin: (login) => {
-      if (!login.token) return { ok: false, code: 4, detail: 'no token' };
-      return {
-        ok: true,
-        userId: `u-${login.token}`,
-        entityId: `e-u-${login.token}`,
-        entityType: 'player',
-        content: new Uint8Array(0),
-      };
-    },
+    // 定时器：日历按配置的时区算；轮询在下面按 enabled 启动（测试可以直接 poll）。
+    timers: createTimerService({ timeZone: cfg.timers.timeZone || undefined, tickMs: cfg.timers.tickMs }),
+    ...(enterMode
+      ? {
+          enterService: new DemoEnterService({ nodeId }),
+          services: [new SceneService()],
+          serviceState,
+        }
+      : {
+          onLogin: (login: Login) => {
+            if (!login.token) return { ok: false as const, code: 4, detail: 'no token' };
+            return {
+              ok: true as const,
+              userId: `u-${login.token}`,
+              entityId: `e-u-${login.token}`,
+              entityType: 'player',
+              content: new Uint8Array(0),
+            };
+          },
+        }),
     onPlayerCreate: (p) => {
       attachDemoMethods(p);
       // 演示桩的存档：登录 load（Redis→PG，无则新建）后挂到实体上。
@@ -87,17 +110,27 @@ async function main(): Promise<void> {
       if (storage) void loadAndAttach(storage, p);
     },
   });
-  console.log(`[main] 逻辑节点 ${nodeId} 就绪：${links.length} 台 gate，会话宽限 ${cfg.session.graceMs}ms，存储 ${cfg.storage.enabled ? 'on' : 'off'}`);
+  // 单节点内存队列没有服务端自动投递：给 enter 模式起一个投递泵（JetStream 不需要）。
+  const stopPump = enterMode && memoryQueue ? startMemoryWorkQueuePump(memoryQueue, 20) : undefined;
+  console.log(`[main] 逻辑节点 ${nodeId} 就绪：${links.length} 台 gate，会话宽限 ${cfg.session.graceMs}ms，存储 ${cfg.storage.enabled ? 'on' : 'off'}，登录模式 ${cfg.demo.mode}${stopPump ? '（内存队列投递泵 20ms）' : ''}`);
+  if (cfg.timers.enabled) {
+    server.timers.start();
+    console.log(`[main] 定时器：每 ${cfg.timers.tickMs}ms 轮询，时区 ${server.timers.timeZone}`);
+  } else {
+    console.log('[main] 定时器：停用（定时器仍可手动 poll）');
+  }
 
-  // ---- 停机：信号 → server.shutdown（拒新登录→fence→全量落盘→退役）→ 断链路 → 关存储 ----
+  // ---- 停机：信号 → server.shutdown（停时钟→拒新登录→fence→全量落盘→退役）→ 断链路 → 关存储 ----
   let shuttingDown = false;
   const shutdown = async (sig: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`[main] 收到 ${sig}，开始停机…`);
     try {
+      stopPump?.(); // 先停投递：不再把新消息交给正在停的 service
       await server.shutdown();
       for (const l of links) l.close();
+      await workQueue.close();
       await storage?.close();
       await natsConn?.close();
     } catch (err) {
@@ -143,6 +176,7 @@ async function openStorage(cfg: LogicConfig) {
   console.log(`[main] 存储已接：PG ${cfg.storage.pgUrl} + Redis ${cfg.storage.redisUrl}（缓存每 ${cfg.storage.flush.cacheIntervalMs}ms / 库每 ${cfg.storage.flush.pgIntervalMs}ms）`);
   return {
     store,
+    cache: redis.cache,
     close: async () => {
       stopFlush();
       await pg.close();

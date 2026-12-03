@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
-import { create as create6, toBinary as toBinary6 } from "@bufbuild/protobuf";
+import { create as create8, toBinary as toBinary8 } from "@bufbuild/protobuf";
 
 // ../client/src/node.ts
 import WebSocket from "ws";
@@ -669,10 +669,11 @@ var GateForwardClientRequestServiceSchema = /* @__PURE__ */ messageDesc10(file_l
 
 // src/gen/logic_logic_pb.ts
 import { fileDesc as fileDesc11, messageDesc as messageDesc11 } from "@bufbuild/protobuf/codegenv2";
-var file_logic_logic = /* @__PURE__ */ fileDesc11("ChFsb2dpY19sb2dpYy5wcm90bxICZnciaQoSSHViU2Vzc2lvblJlcGxhY2VkEg8KB3VzZXJfaWQYASABKAkSEQoJZW50aXR5X2lkGAIgASgJEhEKCWdhdGVfbmFtZRgDIAEoCRIPCgdjb25uX2lkGAQgASgJEgsKA3NlcRgFIAEoBCKhAQoRSHViU2Vzc2lvbkhhbmRvZmYSDwoHdXNlcl9pZBgBIAEoCRIRCgllbnRpdHlfaWQYAiABKAkSEQoJZ2F0ZV9uYW1lGAMgASgJEg8KB2Nvbm5faWQYBCABKAkSCwoDc2VxGAUgASgEEhEKCWZyb21fbm9kZRgGIAEoCRITCgtlbnRpdHlfdHlwZRgHIAEoCRIPCgdjb250ZW50GAggASgMIkIKF0h1YlNlc3Npb25IYW5kb2ZmUmVzdWx0EgoKAm9rGAEgASgIEg4KBnJlYXNvbhgCIAEoCRILCgNzZXEYAyABKAQiVQoPQ3Jvc3NDYWxsTm90aWZ5Eg8KB3NyY19odWIYASABKAkSDgoGbWV0aG9kGAIgASgJEg8KB2NvbnRlbnQYAyABKAwSEAoIdHJhY2VfaWQYBCABKAlCFFoSbWV0ZXIvc2NoZW1hL3BiO3BiYgZwcm90bzM");
+var file_logic_logic = /* @__PURE__ */ fileDesc11("ChFsb2dpY19sb2dpYy5wcm90bxICZnciaQoSSHViU2Vzc2lvblJlcGxhY2VkEg8KB3VzZXJfaWQYASABKAkSEQoJZW50aXR5X2lkGAIgASgJEhEKCWdhdGVfbmFtZRgDIAEoCRIPCgdjb25uX2lkGAQgASgJEgsKA3NlcRgFIAEoBCKhAQoRSHViU2Vzc2lvbkhhbmRvZmYSDwoHdXNlcl9pZBgBIAEoCRIRCgllbnRpdHlfaWQYAiABKAkSEQoJZ2F0ZV9uYW1lGAMgASgJEg8KB2Nvbm5faWQYBCABKAkSCwoDc2VxGAUgASgEEhEKCWZyb21fbm9kZRgGIAEoCRITCgtlbnRpdHlfdHlwZRgHIAEoCRIPCgdjb250ZW50GAggASgMIkIKF0h1YlNlc3Npb25IYW5kb2ZmUmVzdWx0EgoKAm9rGAEgASgIEg4KBnJlYXNvbhgCIAEoCRILCgNzZXEYAyABKAQiaAoUQ2xpZW50UmVxdWVzdFNlcnZpY2USDwoHc2VydmljZRgBIAEoCRIMCgRnYXRlGAIgASgJEg8KB2Nvbm5faWQYAyABKAkSDwoHdXNlcl9pZBgEIAEoCRIPCgdjb250ZW50GAUgASgMIlUKD0Nyb3NzQ2FsbE5vdGlmeRIPCgdzcmNfaHViGAEgASgJEg4KBm1ldGhvZBgCIAEoCRIPCgdjb250ZW50GAMgASgMEhAKCHRyYWNlX2lkGAQgASgJQhRaEm1ldGVyL3NjaGVtYS9wYjtwYmIGcHJvdG8z");
 var HubSessionReplacedSchema = /* @__PURE__ */ messageDesc11(file_logic_logic, 0);
 var HubSessionHandoffSchema = /* @__PURE__ */ messageDesc11(file_logic_logic, 1);
 var HubSessionHandoffResultSchema = /* @__PURE__ */ messageDesc11(file_logic_logic, 2);
+var ClientRequestServiceSchema = /* @__PURE__ */ messageDesc11(file_logic_logic, 3);
 
 // src/entity.ts
 import {
@@ -974,6 +975,15 @@ var Entity = class {
   fence() {
     return this.actor.fence();
   }
+  /**
+   * 把一段工作放进本实体的串行队列（定时器 / 外部事件用）：与客户端调用共用同一条队列，
+   * 所以它读写的状态不会和 handler 交错。返回 false = 队列已关闭（实体销毁）。
+   *
+   * 定时器服务把它当作 `TimerScope`（见 timers.ts）：`scope.post` 就是这个方法。
+   */
+  post(job) {
+    return this.actor.post(job);
+  }
   /** 队列内的真正分派（同一实体串行执行）。 */
   async runDispatch(method, reqBytes, ctx, needsReply, callbackId) {
     const h = this.handlers.get(method);
@@ -1207,18 +1217,339 @@ var Group = class {
   }
 };
 
+// src/timers.ts
+var DEFAULT_TICK_MS = 100;
+var EntryHeap = class {
+  a = [];
+  get size() {
+    return this.a.length;
+  }
+  peek() {
+    return this.a[0];
+  }
+  push(e) {
+    this.a.push(e);
+    this.siftUp(this.a.length - 1);
+  }
+  pop() {
+    if (this.a.length === 0) return void 0;
+    const top = this.a[0];
+    const last = this.a.pop();
+    if (this.a.length > 0) {
+      this.a[0] = last;
+      this.siftDown(0);
+    }
+    return top;
+  }
+  /** 按 scope 扫描（取消时用）。返回命中的条目。 */
+  all() {
+    return this.a;
+  }
+  clear() {
+    this.a = [];
+  }
+  less(x, y) {
+    return x.due < y.due || x.due === y.due && x.seq < y.seq;
+  }
+  siftUp(i) {
+    while (i > 0) {
+      const parent = i - 1 >> 1;
+      if (!this.less(this.a[i], this.a[parent])) return;
+      [this.a[i], this.a[parent]] = [this.a[parent], this.a[i]];
+      i = parent;
+    }
+  }
+  siftDown(i) {
+    const n = this.a.length;
+    for (; ; ) {
+      const l = i * 2 + 1;
+      const r = l + 1;
+      let smallest = i;
+      if (l < n && this.less(this.a[l], this.a[smallest])) smallest = l;
+      if (r < n && this.less(this.a[r], this.a[smallest])) smallest = r;
+      if (smallest === i) return;
+      [this.a[i], this.a[smallest]] = [this.a[smallest], this.a[i]];
+      i = smallest;
+    }
+  }
+};
+var formatters = /* @__PURE__ */ new Map();
+function formatterFor(timeZone) {
+  let f = formatters.get(timeZone);
+  if (!f) {
+    f = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23"
+    });
+    formatters.set(timeZone, f);
+  }
+  return f;
+}
+function partsOf(ms, fmt) {
+  const out = {};
+  for (const p of fmt.formatToParts(new Date(ms))) {
+    if (p.type === "year" || p.type === "month" || p.type === "day" || p.type === "hour" || p.type === "minute" || p.type === "second") {
+      out[p.type] = Number(p.value);
+    }
+  }
+  return out;
+}
+function zonedToEpoch(year, month, day, hour, minute, second, tz) {
+  const fmt = formatterFor(tz);
+  const want = Date.UTC(year, month - 1, day, hour, minute, second);
+  let ts = want;
+  for (let i = 0; i < 3; i++) {
+    const p = partsOf(ts, fmt);
+    const asUtc = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
+    const diff = want - asUtc;
+    if (diff === 0) break;
+    ts += diff;
+  }
+  return ts;
+}
+function nextDaily(from, spec, tz, graceMs) {
+  const p = partsOf(from, formatterFor(tz));
+  let due = zonedToEpoch(p.year, p.month, p.day, spec.hour, spec.minute, spec.second, tz);
+  if (due + graceMs <= from) {
+    due = zonedToEpoch(p.year, p.month, p.day + 1, spec.hour, spec.minute, spec.second, tz);
+  }
+  return due;
+}
+function nextWeekly(from, spec, tz, graceMs) {
+  const p = partsOf(from, formatterFor(tz));
+  const base = Date.UTC(p.year, p.month - 1, p.day);
+  const cur = new Date(base).getUTCDay();
+  const delta = (spec.weekday - cur + 7) % 7;
+  let due = zonedToEpoch(p.year, p.month, p.day + delta, spec.hour, spec.minute, spec.second, tz);
+  if (due + graceMs <= from) {
+    due = zonedToEpoch(p.year, p.month, p.day + delta + 7, spec.hour, spec.minute, spec.second, tz);
+  }
+  return due;
+}
+function checkInt(name, value, min, max) {
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new RangeError(`${name} \u8D8A\u754C: ${value}\uFF08\u5E94\u5728 ${min}..${max}\uFF09`);
+  }
+}
+function createTimerService(opts = {}) {
+  const nowFn = opts.now ?? Date.now;
+  const timeZone = opts.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  formatterFor(timeZone);
+  const defaultTickMs = opts.tickMs ?? DEFAULT_TICK_MS;
+  const onError = opts.onError ?? ((err, name) => {
+    console.error?.(`[timers] \u5B9A\u65F6\u5668 ${name ?? ""} \u56DE\u8C03\u5931\u8D25:`, err);
+  });
+  const heap = new EntryHeap();
+  const byScope = /* @__PURE__ */ new Map();
+  const stats = { fired: 0, errors: 0, skipped: 0, cancelled: 0 };
+  let live = 0;
+  let seq = 0;
+  let driver;
+  function untrack(e) {
+    const scope = e.opts.scope;
+    if (!scope) return;
+    const set = byScope.get(scope);
+    if (!set) return;
+    set.delete(e);
+    if (set.size === 0) byScope.delete(scope);
+  }
+  function track(e) {
+    const scope = e.opts.scope;
+    if (!scope) return;
+    let set = byScope.get(scope);
+    if (!set) {
+      set = /* @__PURE__ */ new Set();
+      byScope.set(scope, set);
+    }
+    set.add(e);
+  }
+  function cancelEntry(e) {
+    if (e.cancelled) return;
+    e.cancelled = true;
+    untrack(e);
+    if (live > 0) live--;
+    stats.cancelled++;
+  }
+  function report(err, name) {
+    stats.errors++;
+    try {
+      onError(err, name);
+    } catch {
+    }
+  }
+  function fire(e) {
+    stats.fired++;
+    const invoke = () => {
+      try {
+        const r = e.fn();
+        if (typeof r?.then === "function") {
+          void r.catch((err) => report(err, e.opts.name));
+        }
+      } catch (err) {
+        report(err, e.opts.name);
+      }
+    };
+    if (e.opts.scope) {
+      const ok = e.opts.scope.post(invoke);
+      if (!ok) cancelEntry(e);
+      return;
+    }
+    invoke();
+  }
+  function schedule(e) {
+    const handle = {
+      get cancelled() {
+        return e.cancelled;
+      },
+      get due() {
+        return e.due;
+      },
+      cancel() {
+        cancelEntry(e);
+      }
+    };
+    live++;
+    heap.push(e);
+    track(e);
+    return handle;
+  }
+  function add(template, due) {
+    return schedule({ ...template, due, seq: seq++, cancelled: false });
+  }
+  const service = {
+    after(ms, fn, opts2 = {}) {
+      if (!Number.isFinite(ms) || ms < 0) throw new RangeError(`after \u7684\u6BEB\u79D2\u6570\u975E\u6CD5: ${ms}`);
+      return add({ fn, opts: opts2 }, nowFn() + ms);
+    },
+    every(ms, fn, opts2 = {}) {
+      if (!Number.isFinite(ms) || ms <= 0) throw new RangeError(`every \u7684\u95F4\u9694\u5FC5\u987B\u5927\u4E8E 0: ${ms}`);
+      const due = nowFn() + (opts2.immediate ? 0 : ms);
+      return add({ fn, opts: opts2, intervalMs: ms }, due);
+    },
+    daily(hour, minute, second, fn, opts2 = {}) {
+      checkInt("daily.hour", hour, 0, 23);
+      checkInt("daily.minute", minute, 0, 59);
+      checkInt("daily.second", second, 0, 59);
+      const spec = { hour, minute, second };
+      return add({ fn, opts: opts2, daily: spec }, nextDaily(nowFn(), spec, timeZone, 1e3));
+    },
+    weekly(weekday, hour, minute, second, fn, opts2 = {}) {
+      checkInt("weekly.weekday", weekday, 0, 6);
+      checkInt("weekly.hour", hour, 0, 23);
+      checkInt("weekly.minute", minute, 0, 59);
+      checkInt("weekly.second", second, 0, 59);
+      const spec = { weekday, hour, minute, second };
+      return add({ fn, opts: opts2, weekly: spec }, nextWeekly(nowFn(), spec, timeZone, 1e3));
+    },
+    cancelScope(scope) {
+      const set = byScope.get(scope);
+      if (!set) return 0;
+      const entries = [...set];
+      for (const e of entries) cancelEntry(e);
+      return entries.length;
+    },
+    poll(now = nowFn()) {
+      let fired = 0;
+      for (; ; ) {
+        const top = heap.peek();
+        if (!top || top.due > now) break;
+        heap.pop();
+        if (top.cancelled) continue;
+        fire(top);
+        fired++;
+        if (top.cancelled) continue;
+        if (top.intervalMs !== void 0) {
+          let due = top.due + top.intervalMs;
+          if (due <= now) {
+            const missed = Math.floor((now - due) / top.intervalMs) + 1;
+            due += missed * top.intervalMs;
+            stats.skipped += missed;
+          }
+          top.due = due;
+          heap.push(top);
+        } else if (top.daily) {
+          top.due = nextDaily(now, top.daily, timeZone, 0);
+          heap.push(top);
+        } else if (top.weekly) {
+          top.due = nextWeekly(now, top.weekly, timeZone, 0);
+          heap.push(top);
+        } else {
+          untrack(top);
+          if (live > 0) live--;
+        }
+      }
+      return fired;
+    },
+    start(tickMs = defaultTickMs) {
+      if (driver !== void 0) return;
+      if (!Number.isFinite(tickMs) || tickMs <= 0) throw new RangeError(`tickMs \u5FC5\u987B\u5927\u4E8E 0: ${tickMs}`);
+      driver = setInterval(() => {
+        service.poll();
+      }, tickMs);
+      driver.unref?.();
+    },
+    stop() {
+      if (driver !== void 0) {
+        clearInterval(driver);
+        driver = void 0;
+      }
+      for (const e of heap.all()) cancelEntry(e);
+      heap.clear();
+      byScope.clear();
+      live = 0;
+    },
+    get running() {
+      return driver !== void 0;
+    },
+    get size() {
+      return live;
+    },
+    get stats() {
+      return stats;
+    },
+    get timeZone() {
+      return timeZone;
+    }
+  };
+  return service;
+}
+
 // src/server.ts
 function ticketSubject(nodeId) {
   return `hub_${nodeId}_mq`;
 }
 function createLogicServer(opts) {
   const { nodeId } = opts;
+  const onLogin = opts.onLogin;
+  if (opts.enterService) {
+    if (!opts.workQueue || !opts.serviceState) {
+      throw new Error("enterService \u9700\u8981 workQueue \u4E0E serviceState\uFF08\u57FA\u7C7B\u7528\u5B83\u4EEC\u6295\u9012\u4E0E\u8BB0\u8D26\uFF09");
+    }
+    opts.enterService.attach({ nodeId, queue: opts.workQueue, state: opts.serviceState });
+  }
+  if (opts.services && opts.services.length > 0) {
+    if (!opts.workQueue) {
+      throw new Error("services \u9700\u8981 workQueue\uFF08\u6BCF\u4E2A service \u5728\u81EA\u5DF1\u7684\u961F\u5217\u4E0A\u6D88\u8D39\uFF09");
+    }
+    const host = { nodeId, entityOf, entityOfUser, createPlayer: attachPlayer, kick };
+    for (const svc of opts.services) {
+      svc.attach({ nodeId, queue: opts.workQueue, host });
+    }
+  }
   const view = opts.view ?? (() => new Uint8Array(0));
+  const timers = opts.timers ?? createTimerService();
   const entities = /* @__PURE__ */ new Map();
   const byUser = /* @__PURE__ */ new Map();
   const groups = /* @__PURE__ */ new Map();
   const stats = {
     logins: 0,
+    enterFannedOut: 0,
     rebinds: 0,
     loginRejected: 0,
     unknownEntity: 0,
@@ -1346,6 +1677,9 @@ function createLogicServer(opts) {
   function entityOf(id) {
     return entities.get(id);
   }
+  function ensureEntity(id, type) {
+    return entities.get(id) ?? createEntity(id, type);
+  }
   function entityOfUser(userId) {
     return byUser.get(userId);
   }
@@ -1353,6 +1687,7 @@ function createLogicServer(opts) {
     const e = entities.get(id);
     if (!e) return false;
     cancelGrace(id);
+    timers.cancelScope(e);
     for (const g of groups.values()) {
       g.leave(e);
     }
@@ -1416,6 +1751,32 @@ function createLogicServer(opts) {
         content
       }))
     ));
+  }
+  function attachPlayer(input) {
+    const { userId, entityId, entityType, gateName, connId, content } = input;
+    const sameId = entities.get(entityId);
+    if (sameId && sameId.userId === userId) {
+      cancelGrace(entityId);
+      sameId.rebind(connId, gateName);
+      stats.rebinds++;
+      announcePlayer(gateName, connId, userId, sameId.id, sameId.type, content);
+      stats.logins++;
+      return sameId;
+    }
+    const sameUser = byUser.get(userId);
+    if (sameUser && sameUser.id !== entityId) {
+      destroyEntity(sameUser.id, "replaced");
+    }
+    if (sameId && sameId.userId !== userId) {
+      destroyEntity(sameId.id, "replaced");
+    }
+    const player = new Entity(entityId, entityType, down, { connId, gateName, userId });
+    entities.set(entityId, player);
+    byUser.set(userId, player);
+    opts.onPlayerCreate?.(player);
+    announcePlayer(gateName, connId, userId, entityId, entityType, content);
+    stats.logins++;
+    return player;
   }
   function createGroup(id) {
     const existing = groups.get(id);
@@ -1495,7 +1856,37 @@ function createLogicServer(opts) {
           kick(fwd.connId, gateName, ERR.TARGET_BUSY, "\u8282\u70B9\u6B63\u5728\u505C\u673A");
           return;
         }
-        const decision = opts.onLogin(login, { connId: fwd.connId, gateName });
+        if (opts.enterService) {
+          const ctx = { gateName, connId: fwd.connId, content: fwd.content };
+          let userId;
+          try {
+            userId = await opts.enterService.login(ctx);
+          } catch (e) {
+            stats.loginRejected++;
+            kick(fwd.connId, gateName, ERR.NOT_AUTHED, e instanceof Error ? e.message : String(e));
+            return;
+          }
+          if (!userId) {
+            stats.loginRejected++;
+            kick(fwd.connId, gateName, ERR.NOT_AUTHED, "\u8BA4\u8BC1\u5931\u8D25");
+            return;
+          }
+          try {
+            await opts.enterService.enterService(userId, ctx);
+          } catch (e) {
+            stats.loginRejected++;
+            kick(fwd.connId, gateName, ERR.UNKNOWN, e instanceof Error ? e.message : String(e));
+            return;
+          }
+          stats.enterFannedOut++;
+          return;
+        }
+        if (!onLogin) {
+          stats.loginRejected++;
+          kick(fwd.connId, gateName, ERR.NOT_FOUND, "\u672C\u8282\u70B9\u4E0D\u662F\u5165\u53E3\u670D\u52A1\uFF0C\u767B\u5F55\u8BF7\u6295\u7ED9 EnterService");
+          return;
+        }
+        const decision = onLogin(login, { connId: fwd.connId, gateName });
         if (!decision.ok) {
           stats.loginRejected++;
           kick(fwd.connId, gateName, decision.code, decision.detail);
@@ -1541,32 +1932,14 @@ function createLogicServer(opts) {
             }))
           ));
         }
-        const sameId = entities.get(decision.entityId);
-        if (sameId && sameId.userId === decision.userId) {
-          cancelGrace(decision.entityId);
-          sameId.rebind(fwd.connId, gateName);
-          stats.rebinds++;
-          announcePlayer(gateName, fwd.connId, decision.userId, sameId.id, sameId.type, decision.content);
-          stats.logins++;
-          return;
-        }
-        const sameUser = byUser.get(decision.userId);
-        if (sameUser && sameUser.id !== decision.entityId) {
-          destroyEntity(sameUser.id, "replaced");
-        }
-        if (sameId && sameId.userId !== decision.userId) {
-          destroyEntity(sameId.id, "replaced");
-        }
-        const player = new Entity(decision.entityId, decision.entityType, down, {
-          connId: fwd.connId,
+        attachPlayer({
+          userId: decision.userId,
+          entityId: decision.entityId,
+          entityType: decision.entityType,
           gateName,
-          userId: decision.userId
+          connId: fwd.connId,
+          content: decision.content
         });
-        entities.set(decision.entityId, player);
-        byUser.set(decision.userId, player);
-        opts.onPlayerCreate?.(player);
-        announcePlayer(gateName, fwd.connId, decision.userId, decision.entityId, decision.entityType, decision.content);
-        stats.logins++;
         return;
       }
       case "gate.clientRequest": {
@@ -1760,7 +2133,9 @@ function createLogicServer(opts) {
   return {
     nodeId,
     stats,
+    timers,
     createEntity,
+    ensureEntity,
     entityOf,
     entityOfUser,
     destroyEntity,
@@ -1780,6 +2155,7 @@ function createLogicServer(opts) {
     shutdown: async () => {
       if (shuttingDown) return;
       shuttingDown = true;
+      timers.stop();
       for (const id of [...graceTimers.keys()]) cancelGrace(id);
       for (const p of nodePending.values()) {
         clearTimeout(p.timer);
@@ -1793,15 +2169,257 @@ function createLogicServer(opts) {
         destroyEntity(e.id, "disconnect");
       }
       await Promise.allSettled([...pendingSaves]);
+      await Promise.allSettled((opts.services ?? []).map((svc) => svc.stop()));
       disposeBus?.();
     }
   };
 }
 
+// src/demo_enter.ts
+import { create as create7, fromBinary as fromBinary6, toBinary as toBinary7 } from "@bufbuild/protobuf";
+
+// src/enter_service.ts
+import { create as create6, toBinary as toBinary6 } from "@bufbuild/protobuf";
+var EnterService = class {
+  constructor(targets = []) {
+    this.targets = targets;
+  }
+  runtime;
+  /** 每个玩家最近一次占位用的序号（只增；接管的幂等键会带它）。 */
+  lastSeq = /* @__PURE__ */ new Map();
+  /**
+   * **基类实现**：把一条 `ClientRequestService` 投给它的 service（至少一次）。
+   *
+   * - 幂等键 `{user}:{service}:{conn}`：同一次登录重复投不会让接收方处理两次；
+   * - 目标 service 必须在构造时给的 `targets` 里（缺失 = 配置错了，直接抛，别静默丢）；
+   * - 投出去**之后**才记在线表：没投出去就不该声称"这个人在这个 service 上有对象"。
+   */
+  async requestService(req) {
+    const rt = this.runtime;
+    if (!rt) {
+      throw new Error("EnterService \u8FD8\u6CA1\u6302\u5230\u903B\u8F91\u670D\u4E0A\uFF08createLogicServer \u5FD8\u4E86\u4F20 enterService\uFF1F\uFF09");
+    }
+    const target = this.targets.find((t) => t.name === req.service);
+    if (!target) {
+      throw new Error(`EnterService \u4E0D\u8BA4\u8BC6 service "${req.service}"\uFF08\u8BF7\u5199\u8FDB targets \u914D\u7F6E\uFF09`);
+    }
+    const subject = target.subject ?? `svc.${req.service}`;
+    const msgId = `${req.userId}:${req.service}:${req.connId}`;
+    await rt.queue.publish(subject, toBinary6(ClientRequestServiceSchema, create6(ClientRequestServiceSchema, {
+      service: req.service,
+      gate: req.gate,
+      connId: req.connId,
+      userId: req.userId,
+      content: req.content
+    })), { msgId });
+    const map = await rt.state.load(req.userId);
+    const seq = (this.lastSeq.get(req.userId) ?? 0) + 1;
+    this.lastSeq.set(req.userId, seq);
+    map[req.service] = { node: target.node, seq, gate: req.gate, conn: req.connId };
+    await rt.state.save(req.userId, map);
+  }
+  /** 上次登录时这个玩家在哪些 service 有对象（子类编排时用）。 */
+  async previousServices(userId) {
+    if (!this.runtime) throw new Error("EnterService \u8FD8\u6CA1\u6302\u5230\u903B\u8F91\u670D\u4E0A");
+    return this.runtime.state.load(userId);
+  }
+  /** 玩家彻底离线时清掉在线表（子类在业务判定"不再回来"时调）。 */
+  async forget(userId) {
+    if (!this.runtime) throw new Error("EnterService \u8FD8\u6CA1\u6302\u5230\u903B\u8F91\u670D\u4E0A");
+    this.lastSeq.delete(userId);
+    await this.runtime.state.remove(userId);
+  }
+  /** 框架用：挂上运行时。只能挂一次。 */
+  attach(runtime) {
+    if (this.runtime) throw new Error("EnterService \u5DF2\u7ECF\u6302\u8FC7\u4E86");
+    this.runtime = runtime;
+  }
+};
+
+// src/service.ts
+import { fromBinary as fromBinary5 } from "@bufbuild/protobuf";
+var Service = class {
+  constructor(name, opts = {}) {
+    this.name = name;
+    this.opts = opts;
+  }
+  runtime;
+  consumer;
+  /** 基类给子类的能力面（`entityOfUser` / `createPlayer` / `kick`）。 */
+  get host() {
+    if (!this.runtime) throw new Error(`service ${this.name} \u8FD8\u6CA1\u6302\u5230\u903B\u8F91\u670D\u4E0A`);
+    return this.runtime.host;
+  }
+  /** 框架用：挂上运行时并开始消费（只能挂一次）。 */
+  attach(runtime) {
+    if (this.runtime) throw new Error(`service ${this.name} \u5DF2\u7ECF\u6302\u8FC7\u4E86`);
+    this.runtime = runtime;
+    const subject = this.opts.subject ?? `svc.${this.name}`;
+    this.consumer = runtime.queue.consume(subject, this.durable, async (body) => {
+      const req = fromBinary5(ClientRequestServiceSchema, body);
+      await this.onRequestService(req);
+    });
+  }
+  /** 停止消费（未 ack 的消息留在队列里，下次启动接着投）。 */
+  async stop() {
+    await this.consumer?.stop();
+    this.consumer = void 0;
+  }
+  /** 这个 service 消费的 subject（诊断/日志用）。 */
+  get subject() {
+    return this.opts.subject ?? `svc.${this.name}`;
+  }
+  /** durable 名（诊断/日志用；同 service 多节点必须一致）。 */
+  get durable() {
+    return this.opts.durable ?? `svc_${this.name}`;
+  }
+};
+
+// src/demo_enter.ts
+function demoEntityId(userId) {
+  return `e-${userId}`;
+}
+function demoUserId(login) {
+  return login.token ? `u-${login.token}` : null;
+}
+var DemoEnterService = class extends EnterService {
+  constructor(opts) {
+    const services = opts.services ?? ["scene"];
+    const targets = services.map((name) => ({ name, node: opts.nodeId }));
+    super(targets);
+  }
+  /** 认证：登录消息解不开或没有 token → null（gate 会踢线并回 NOT_AUTHED）。 */
+  login(ctx) {
+    let login;
+    try {
+      login = fromBinary6(LoginSchema2, ctx.content);
+    } catch {
+      return null;
+    }
+    return demoUserId(login);
+  }
+  /** 编排：当前只有一个场景 service，逐个投出去（每个 service 一条消息）。 */
+  async enterService(userId, ctx) {
+    for (const target of this.targets) {
+      await this.requestService(create7(ClientRequestServiceSchema, {
+        service: target.name,
+        gate: ctx.gateName,
+        connId: ctx.connId,
+        userId,
+        content: ctx.content
+      }));
+    }
+  }
+};
+var SceneService = class extends Service {
+  constructor(opts = {}) {
+    super("scene", opts);
+  }
+  onRequestService(req) {
+    const entityId = demoEntityId(req.userId);
+    this.host.createPlayer({
+      userId: req.userId,
+      entityId,
+      entityType: "player",
+      gateName: req.gate,
+      connId: req.connId,
+      // 初始视图：样例用 RefreshEntity 当"玩家信息"的编码；content 对框架是不透明字节，
+      // 业务换成自己的 PlayerInfo 即可（客户端按约定的 schema 解）。
+      content: toBinary7(RefreshEntitySchema, create7(RefreshEntitySchema, {
+        entityId,
+        entityType: "player",
+        reason: 0
+      }))
+    });
+  }
+};
+
+// src/service_state.ts
+var DEFAULT_TTL_MS = 15 * 6e4;
+function cloneMap(m) {
+  return Object.fromEntries(Object.entries(m).map(([k, v]) => [k, { ...v }]));
+}
+function createMemoryServiceState() {
+  const maps = /* @__PURE__ */ new Map();
+  return {
+    async load(userId) {
+      return cloneMap(maps.get(userId) ?? {});
+    },
+    async save(userId, entries) {
+      maps.set(userId, cloneMap(entries));
+    },
+    async remove(userId) {
+      maps.delete(userId);
+    }
+  };
+}
+
+// src/workqueue.ts
+import { AckPolicy } from "nats";
+function createMemoryWorkQueue() {
+  const items = [];
+  const consumers = [];
+  const sameMsg = (a, subject, msgId) => msgId !== void 0 && a.subject === subject && a.msgId === msgId;
+  const queue = {
+    async publish(subject, body, opts) {
+      if (opts?.msgId !== void 0 && items.some((it) => sameMsg(it, subject, opts.msgId))) {
+        return;
+      }
+      items.push({ subject, body, msgId: opts?.msgId });
+    },
+    consume(subject, durable, handler) {
+      const c = { subject, durable, handler, stopped: false };
+      consumers.push(c);
+      return {
+        async stop() {
+          c.stopped = true;
+        }
+      };
+    },
+    async deliver() {
+      for (const it of [...items]) {
+        const c = consumers.find((x) => !x.stopped && x.subject === it.subject);
+        if (!c) continue;
+        const idx = items.indexOf(it);
+        if (idx < 0) continue;
+        try {
+          await c.handler(it.body, it.msgId);
+        } catch {
+          continue;
+        }
+        if (items[idx] === it) items.splice(idx, 1);
+      }
+      return items.length;
+    },
+    pending(subject) {
+      return subject === void 0 ? items.length : items.filter((it) => it.subject === subject).length;
+    },
+    pendingMsgIds() {
+      return items.flatMap((it) => it.msgId === void 0 ? [] : [it.msgId]);
+    },
+    async close() {
+      for (const c of consumers) c.stopped = true;
+      consumers.length = 0;
+    }
+  };
+  return queue;
+}
+function startMemoryWorkQueuePump(queue, intervalMs = 50) {
+  if (!Number.isFinite(intervalMs) || intervalMs <= 0) {
+    throw new RangeError(`pump \u95F4\u9694\u5FC5\u987B\u5927\u4E8E 0: ${intervalMs}`);
+  }
+  const timer = setInterval(() => {
+    void queue.deliver().catch((err) => {
+      console.error?.("[workqueue] \u5185\u5B58\u961F\u5217\u6295\u9012\u5931\u8D25:", err);
+    });
+  }, intervalMs);
+  timer.unref?.();
+  return () => clearInterval(timer);
+}
+
 // scripts/e2e.ts
-var LOGIC_PORT = 19501;
-var CLIENT_PORT = 19502;
-var ENTITY_ID = "e-e2e-player";
+var DIRECT = { logic: 19501, client: 19502 };
+var ENTER = { logic: 19511, client: 19512 };
 var GATE_BIN = process.env.GATE_BIN ?? join(fileURLToPath(new URL(".", import.meta.url)), "gate-e2e.exe");
 var GENCERT_BIN = process.env.GENCERT_BIN ?? join(fileURLToPath(new URL(".", import.meta.url)), "gencert-e2e.exe");
 var log = (...a) => console.log("[e2e]", ...a);
@@ -1838,32 +2456,47 @@ function waitFor(client, event, timeoutMs, pred) {
     });
   });
 }
-async function main() {
+async function startGate(ports, enterService) {
   const dir = mkdtempSync(join(tmpdir(), "gate-e2e-"));
   const cfg = join(dir, "config.json");
-  writeFileSync(cfg, JSON.stringify({
+  const config = {
     listen: {
-      logic_port: LOGIC_PORT,
-      client_port: CLIENT_PORT,
+      logic_port: ports.logic,
+      client_port: ports.client,
       read_timeout_s: 6,
       // NotifyConnID 建议心跳 = 6/3 = 2s
       tls_cert_file: join(dir, "cert.pem").replaceAll("\\", "/"),
       tls_key_file: join(dir, "key.pem").replaceAll("\\", "/")
     }
-  }));
+  };
+  if (enterService) config.client = { enter_service: enterService };
+  writeFileSync(cfg, JSON.stringify(config));
   await new Promise((resolve, reject) => {
     const g = spawn(GENCERT_BIN, ["-out", dir], { stdio: ["ignore", "pipe", "pipe"] });
     g.on("error", reject);
     g.on("exit", (code) => code === 0 ? resolve() : reject(new Error(`gencert \u9000\u51FA\u7801 ${code}`)));
   });
-  const gate = spawn(GATE_BIN, ["-config", cfg], { stdio: ["ignore", "pipe", "pipe"] });
-  gate.on("error", (e) => fail(`\u8D77\u4E0D\u4E86 gate\uFF08${GATE_BIN}\uFF09: ${e.message}`));
+  const proc = spawn(GATE_BIN, ["-config", cfg], { stdio: ["ignore", "pipe", "pipe"] });
+  proc.on("error", (e) => fail(`\u8D77\u4E0D\u4E86 gate\uFF08${GATE_BIN}\uFF09: ${e.message}`));
+  await waitPort(ports.logic);
+  await waitPort(ports.client);
+  log(`gate \u8D77\u6765\u4E86\uFF08logic :${ports.logic} / wss :${ports.client}${enterService ? ` / enter_service=${enterService}` : ""}\uFF09`);
+  return { proc, dir };
+}
+async function stopGate(gate) {
+  gate.proc.kill();
+  await sleep(100);
   try {
-    await waitPort(LOGIC_PORT);
-    await waitPort(CLIENT_PORT);
-    log(`gate \u8D77\u6765\u4E86\uFF08logic :${LOGIC_PORT} / wss :${CLIENT_PORT}\uFF09`);
-    const gateLink = await connectGate({ host: "127.0.0.1", port: LOGIC_PORT, nodeId: "n-e2e-logic" });
+    rmSync(gate.dir, { recursive: true, force: true });
+  } catch {
+  }
+}
+async function runDirect() {
+  const gate = await startGate(DIRECT);
+  try {
+    const gateLink = await connectGate({ host: "127.0.0.1", port: DIRECT.logic, nodeId: "n-e2e-logic" });
     log(`\u903B\u8F91\u670D\u5DF2\u8FDE\u4E0A gate\uFF1A${gateLink.name}`);
+    const ENTITY_ID = "e-e2e-player";
     let player;
     const server = createLogicServer({
       gates: [gateLink],
@@ -1876,11 +2509,11 @@ async function main() {
       },
       onPlayerCreate: (p) => {
         player = p;
-        p.register("entity.attack", RefreshEntitySchema, RefreshEntitySchema, (req) => create6(RefreshEntitySchema, { entityId: `hit-${req.entityId}`, entityType: "player", reason: 1 }));
+        p.register("entity.attack", RefreshEntitySchema, RefreshEntitySchema, (req) => create8(RefreshEntitySchema, { entityId: `hit-${req.entityId}`, entityType: "player", reason: 1 }));
       }
     });
     const client = new MeterClient({
-      url: `wss://127.0.0.1:${CLIENT_PORT}/ws`,
+      url: `wss://127.0.0.1:${DIRECT.client}/ws`,
       transport: nodeTransport({ rejectUnauthorized: false }),
       // 自签证书
       token: "e2e-token",
@@ -1896,8 +2529,8 @@ async function main() {
     if (client.entities.get(ENTITY_ID) === void 0) fail("SDK \u5B9E\u4F53\u8868\u6CA1\u8BB0\u73A9\u5BB6");
     if (server.entityOf(ENTITY_ID) !== player) fail("\u903B\u8F91\u670D\u6CA1\u5EFA\u73A9\u5BB6\u5B9E\u4F53");
     log(`\u2460\u2461 \u63E1\u624B+\u767B\u5F55 \u2705  NotifyConnID \u2192 LoginResult{u=${result.userId}, e=${result.entityId}, token=${result.resumeToken.length}B} + entityCreate`);
-    const atkReq = create6(RefreshEntitySchema, { entityId: "m1", entityType: "monster", reason: 2 });
-    const rsp = await client.callEntity(ENTITY_ID, "entity.attack", toBinary6(RefreshEntitySchema, atkReq), RefreshEntitySchema);
+    const atkReq = create8(RefreshEntitySchema, { entityId: "m1", entityType: "monster", reason: 2 });
+    const rsp = await client.callEntity(ENTITY_ID, "entity.attack", toBinary8(RefreshEntitySchema, atkReq), RefreshEntitySchema);
     if (rsp.entityId !== "hit-m1") fail(`\u56DE\u5305\u5185\u5BB9\u4E0D\u5BF9: ${rsp.entityId}`);
     log("\u2462 callEntity \u95ED\u73AF \u2705  attack(m1) \u2192 hit-m1\uFF08SDK \u89E3\u5305\uFF09");
     const callP = waitFor(
@@ -1909,13 +2542,13 @@ async function main() {
     const queried = player.rpcRequest("entity.query", new Uint8Array(0), RefreshEntitySchema);
     const call = await callP;
     if (call.reply === void 0) fail("serverCall REQUEST \u5E94\u5E26 reply");
-    call.reply(toBinary6(RefreshEntitySchema, create6(RefreshEntitySchema, { entityId: "client-side", entityType: "player" })));
+    call.reply(toBinary8(RefreshEntitySchema, create8(RefreshEntitySchema, { entityId: "client-side", entityType: "player" })));
     if ((await queried).entityId !== "client-side") fail("rpcRequest \u56DE\u5305\u4E0D\u5BF9");
     log("\u2463 entity.rpcRequest \u95ED\u73AF \u2705  query \u2192 client-side");
     const group = server.createGroup("scene-e2e");
     group.join(player);
     const chatP = waitFor(client, "serverCall", 5e3, (p) => p.method === "scene.chat");
-    group.rpcNotify("scene.chat", toBinary6(RefreshEntitySchema, create6(RefreshEntitySchema, { entityId: "scene" })), { from: ENTITY_ID });
+    group.rpcNotify("scene.chat", toBinary8(RefreshEntitySchema, create8(RefreshEntitySchema, { entityId: "scene" })), { from: ENTITY_ID });
     const chat = await chatP;
     if (chat.reply !== void 0) fail("NOTIFY \u4E0D\u8BE5\u5E26 reply");
     const noticeP = waitFor(client, "serverCall", 5e3, (p) => p.method === "server.notice");
@@ -1934,19 +2567,76 @@ async function main() {
     if (reView.entityId !== ENTITY_ID) fail(`\u91CD\u8FDE\u540E\u5B9E\u4F53\u89C6\u56FE\u4E0D\u5BF9: ${reView.entityId}`);
     if (server.entityOf(ENTITY_ID) !== player) fail("\u91CD\u8FDE\u540E\u903B\u8F91\u670D\u5B9E\u4F53\u5E94\u662F\u540C\u4E00\u4E2A\u5BF9\u8C61");
     if (server.stats.reconnects !== 1) fail(`reconnects \u8BA1\u6570\u4E0D\u5BF9: ${server.stats.reconnects}`);
-    const rsp2 = await client.callEntity(ENTITY_ID, "entity.attack", toBinary6(RefreshEntitySchema, atkReq), RefreshEntitySchema);
+    const rsp2 = await client.callEntity(ENTITY_ID, "entity.attack", toBinary8(RefreshEntitySchema, atkReq), RefreshEntitySchema);
     if (rsp2.entityId !== "hit-m1") fail(`\u91CD\u8FDE\u540E\u7684\u8C03\u7528\u95ED\u73AF\u4E0D\u5BF9: ${rsp2.entityId}`);
     log(`\u2467 \u65AD\u7EBF\u91CD\u8FDE \u2705  ${client.currentConnId}\uFF08\u590D\u7528\u5B9E\u4F53 + \u89C6\u56FE\u91CD\u5EFA + \u8C03\u7528\u95ED\u73AF\uFF09`);
     client.close();
-    console.log("\ne2e \u5168\u94FE\u8DEF\u901A\u8FC7 \u2705");
-  } finally {
-    gate.kill();
+    await server.shutdown();
+    gateLink.close();
     await sleep(100);
-    try {
-      rmSync(dir, { recursive: true, force: true });
-    } catch {
-    }
+  } finally {
+    await stopGate(gate);
   }
+}
+var ENTER_NODE = "n-e2e-enter";
+async function runEnter() {
+  const gate = await startGate(ENTER, ENTER_NODE);
+  try {
+    const gateLink = await connectGate({ host: "127.0.0.1", port: ENTER.logic, nodeId: ENTER_NODE });
+    const queue = createMemoryWorkQueue();
+    const state = createMemoryServiceState();
+    let player;
+    const server = createLogicServer({
+      gates: [gateLink],
+      nodeId: ENTER_NODE,
+      graceMs: 1e4,
+      workQueue: queue,
+      serviceState: state,
+      enterService: new DemoEnterService({ nodeId: ENTER_NODE }),
+      services: [new SceneService()],
+      onPlayerCreate: (p) => {
+        player = p;
+        p.register("entity.attack", RefreshEntitySchema, RefreshEntitySchema, (req) => create8(RefreshEntitySchema, { entityId: `hit-${req.entityId}`, entityType: "player" }));
+      }
+    });
+    const stopPump = startMemoryWorkQueuePump(queue, 10);
+    try {
+      const client = new MeterClient({
+        url: `wss://127.0.0.1:${ENTER.client}/ws`,
+        transport: nodeTransport({ rejectUnauthorized: false }),
+        token: "enter-token",
+        log: (m) => log("[sdk-enter]", m)
+      });
+      const expectedEntity = demoEntityId("u-enter-token");
+      const created = waitFor(client, "entityCreate", 5e3);
+      const result = await client.connect();
+      const view = await created;
+      if (result.userId !== "u-enter-token") fail(`EnterService \u767B\u5F55 user_id \u4E0D\u5BF9: ${result.userId}`);
+      if (result.entityId !== expectedEntity) fail(`EnterService \u767B\u5F55 entity_id \u4E0D\u5BF9: ${result.entityId}`);
+      if (view.entityId !== expectedEntity) fail(`\u591A service \u5B9E\u4F53\u89C6\u56FE\u4E0D\u5BF9: ${view.entityId}`);
+      if (server.entityOf(expectedEntity) !== player) fail("scene service \u6CA1\u5EFA\u51FA\u73A9\u5BB6\u5B9E\u4F53");
+      const svcMap = await state.load("u-enter-token");
+      if (svcMap.scene?.node !== ENTER_NODE) fail(`svc \u5728\u7EBF\u8868\u4E0D\u5BF9: ${JSON.stringify(svcMap)}`);
+      const atk = create8(RefreshEntitySchema, { entityId: "m-enter", entityType: "monster" });
+      const rsp = await client.callEntity(expectedEntity, "entity.attack", toBinary8(RefreshEntitySchema, atk), RefreshEntitySchema);
+      if (rsp.entityId !== "hit-m-enter") fail(`\u591A service \u8C03\u7528\u95ED\u73AF\u4E0D\u5BF9: ${rsp.entityId}`);
+      log(`\u2468 EnterService \u7AEF\u5230\u7AEF \u2705  gate(enter_service) \u2192 DemoEnterService \u2192 svc.scene \u2192 SceneService \u2192 ${result.entityId}\uFF1B\u8C03\u7528\u95ED\u73AF`);
+      client.close();
+    } finally {
+      stopPump();
+      await server.shutdown();
+      gateLink.close();
+      await queue.close();
+      await sleep(100);
+    }
+  } finally {
+    await stopGate(gate);
+  }
+}
+async function main() {
+  await runDirect();
+  await runEnter();
+  console.log("\ne2e \u5168\u94FE\u8DEF\u901A\u8FC7 \u2705");
 }
 main().catch((e) => {
   console.error("[e2e] \u5931\u8D25:", e);
